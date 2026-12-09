@@ -295,7 +295,7 @@ def format_report(label: str, changes: list, baseline: Optional[str],
     """把变动榜排成播报文本。"""
     head = f"【PT{label}】{today}"
     if not changes:
-        return head + "\n暂无可比数据（订阅玩家不足两期快照，或两期都没拿到 PT）"
+        return head + "\n暂无可比数据：订阅玩家不足两期快照，或两期均未取得 PT"
     lines = [head, f"对比: {baseline} → {today}", ""]
     for i, row in enumerate(changes, 1):
         # 兼容旧 6 元组（无段位晋升信息）

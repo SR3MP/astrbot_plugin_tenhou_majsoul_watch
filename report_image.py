@@ -120,7 +120,7 @@ def render_report_png(reports: list, out_path: str, max_rows: int = 30) -> Optio
 
             if not changes:
                 draw.rectangle([PAD, y, W - PAD, y + ROW_H], fill=_COL_STRIPE)
-                msg = "暂无可比数据（订阅玩家不足两期快照，或两期都没拿到 PT）"
+                msg = "暂无可比数据：订阅玩家不足两期快照，或两期均未取得 PT"
                 tw = _text_w(draw, msg, f_cell)
                 draw.text((PAD + (sum(COLS) - tw) // 2, y + 7), msg, font=f_cell, fill=_COL_SUB)
                 y += ROW_H

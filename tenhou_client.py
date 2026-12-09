@@ -63,7 +63,7 @@ class LogReplayParser:
         except Exception as e:
             return f"牌谱拉取失败: {e}\n码: {self.code}"
         if "<mjloggm" not in xml:
-            return f"找不到牌谱（码无效或已归档）: {self.code}"
+            return f"找不到牌谱，码无效或已归档: {self.code}"
         try:
             return self._render(xml)
         except Exception as e:
@@ -135,7 +135,7 @@ class LogReplayParser:
             lines.append("")
 
         if not rounds:
-            lines.append("本牌谱没有已结算的小局（可能刚开局或已被清理）。")
+            lines.append("本牌谱没有已结算的小局，可能刚开局或已被清理。")
             return "\n".join(lines)
 
         rows, notes = end_rows(owari, players, scores)

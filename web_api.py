@@ -157,7 +157,7 @@ class WatchWebAPI:
         elif not cl.has_credentials:
             ms_login = "未配置账号"
         else:
-            ms_login = f"未登录（{cl.last_error or '待重试'}）"
+            ms_login = f"未登录，原因: {cl.last_error or '待重试'}"
 
         # 当前跟踪中的对局
         th_live = sum(len(d) for d in p._th_sessions.values())

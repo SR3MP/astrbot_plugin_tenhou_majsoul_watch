@@ -243,7 +243,7 @@ def _koromo_search_player(pl: str, nickname: str) -> list:
                 detail = ""
             if e.code == 429 or "cap-token" in detail:
                 _KOROMO_BLOCKED = (
-                    "牌谱屋对当前网络出口限流（HTTP 429 x-cap-token-required）")
+                    "牌谱屋对当前网络出口限流，HTTP 429 x-cap-token-required")
                 logger.debug(f"[koromo] 被反爬拦下: {detail[:120]}")
             else:
                 logger.debug(f"[koromo] 分片 {shard} HTTP {e.code}: {detail[:120]}")
@@ -1672,8 +1672,11 @@ class MahjongSoulWatcher:
     END_UNCONFIRMED = 45 * 60
     # 一场对局最长留档，超过就丢弃（掉线/异常时的兜底）
     GAME_TTL = 6 * 3600
-    # 牌谱接口连续报"读不了"的错误多少次才彻底放弃这条路
+    # 牌谱接口连续报真错误多少次才退避。不再永久关死：暂停一段后自动重试，
+    # 避免一阵抖动/临时限流把整条终局牌谱路废掉，之后再也没有名次和点数。
     RECORD_FAIL_LIMIT = 3
+    RECORD_BACKOFF_BASE = 60       # 首次退避 60 秒
+    RECORD_BACKOFF_MAX = 10 * 60   # 退避封顶 10 分钟
     # 这两个 code 是时机问题不是权限问题，等着就好：
     #   1203 = 终局后牌谱还没生成；540 = 对局还在进行中（实测掉出 live list
     #   的进行中局一律回 540，旧版把它当接口坏掉，3 次就把牌谱这条路整个关了，
@@ -1695,9 +1698,13 @@ class MahjongSoulWatcher:
         self._games: dict[str, dict] = {}    # uuid → 对局状态
         self._thread = None
         self._stop = threading.Event()
-        # fetchGameRecord 真报错才关掉这条路；RECORD_WAIT_CODES 只是时机未到
+        # 牌谱路启用标志（保留给 wgstat 展示用）。真报错不再永久关死，改为退避：
+        # 连续 RECORD_FAIL_LIMIT 次真错误后暂停重试，退避翻倍到上限，成功即清零。
         self.record_detail = True
         self._record_fails = 0
+        self._record_pause_until = 0.0   # 退避到这个时间点前不再请求牌谱
+        self._record_backoff = self.RECORD_BACKOFF_BASE
+        self._record_last_error = ""
 
     @property
     def running(self) -> bool:
@@ -1849,11 +1856,17 @@ class MahjongSoulWatcher:
             if self.record_detail:
                 # 掉出 100 行窗口和真散场在 live list 里一模一样，只有牌谱能分开两者
                 head = self._try_record(uuid_str)
-                if head is None:
+                if head is not None:
+                    self._games.pop(uuid_str, None)
+                    if game["pushed"]:
+                        self._push_end(game, head)
                     continue
-                self._games.pop(uuid_str, None)
-                if game["pushed"]:
-                    self._push_end(game, head)
+                # 牌谱还没生成（1203/540）或正处退避窗口：等够 END_UNCONFIRMED
+                # 还没读出来就按离场计时收场，别让对局一直挂在表里吞终局播报。
+                if now - game["last_seen"] > self.END_UNCONFIRMED:
+                    self._games.pop(uuid_str, None)
+                    if game["pushed"]:
+                        self._push_end(game, None)
             elif now - game["last_seen"] > self.END_UNCONFIRMED:
                 self._games.pop(uuid_str, None)
                 if game["pushed"]:
@@ -1961,9 +1974,29 @@ class MahjongSoulWatcher:
         self._notifier(text, set(game["accounts"]), game["field"], mid,
                        extra=extra)
 
+    def _record_paused(self) -> bool:
+        """牌谱路是否处在退避窗口内。退避只挡请求，不关路，到点自动恢复。"""
+        return time.time() < self._record_pause_until
+
+    def _record_break(self, err: str) -> None:
+        """连续真错误：进入/延长退避。单次错误先累计，够数才暂停。"""
+        self._record_fails += 1
+        self._record_last_error = err
+        if self._record_fails < self.RECORD_FAIL_LIMIT:
+            return
+        if not self._record_paused():
+            # 新的一轮退避：从 base 起，下次翻倍
+            self._record_backoff = self.RECORD_BACKOFF_BASE
+        else:
+            self._record_backoff = min(self.RECORD_BACKOFF_MAX,
+                                       self._record_backoff * 2)
+        self._record_pause_until = time.time() + self._record_backoff
+        logger.info(f"[ms] 牌谱接口连续 {self._record_fails} 次报错（{err}），"
+                    f"暂停 {int(self._record_backoff)} 秒后重试")
+
     def _try_record(self, uuid_str: str) -> Optional[dict]:
         """已结束对局的牌谱 head（含各家终局点数和段位分）；服务器还没给读就返回 None。"""
-        if not self.record_detail:
+        if not self.record_detail or self._record_paused():
             return None
         try:
             rec = self.client.get_game_record(uuid_str)
@@ -1972,16 +2005,16 @@ class MahjongSoulWatcher:
                 # "还不能读"（进行中 / 牌谱未生成），跟权限没关系：这场读不到，下场接着试
                 self._record_fails = 0
             else:
-                self._record_fails += 1
-                if self._record_fails >= self.RECORD_FAIL_LIMIT:
-                    self.record_detail = False
-                    logger.info(f"[ms] 牌谱接口连续 {self._record_fails} 次报错"
-                             f"（{e}），改用段位分变化播报")
+                self._record_break(str(e)[:120])
             return None
         except Exception as e:
             logger.debug(f"[ms] 牌谱拉取失败: {e}")
             return None
+        # 读成功：整条路的失败计数和退避一起清零
         self._record_fails = 0
+        self._record_pause_until = 0.0
+        self._record_backoff = self.RECORD_BACKOFF_BASE
+        self._record_last_error = ""
         head = rec.get("head") or {}
         if not head.get("players"):
             return None
@@ -1994,8 +2027,8 @@ class MahjongSoulWatcher:
         if head is None:
             head = self._try_record(game["uuid"])
         if not head:
-            notes = [f"注: 用时{minutes}分，这场没接入实时观战流，牌谱也还没可读",
-                     "注: 下面只是段位分变化，服务端没给名次和点数"]
+            notes = [f"注: 用时{minutes}分，未接入实时观战流，终局牌谱暂不可读",
+                     "注: 以下仅为段位分变化，名次和点数未提供"]
             notes += [self._pt_line(game, aid) for aid in sorted(game["accounts"])]
             self._notifier(finish_text(mid, [], focus, notes),
                            set(game["accounts"]), game["field"], mid)
@@ -2007,7 +2040,7 @@ class MahjongSoulWatcher:
                             float(p.get("grading_score") or 0.0))
                           for p in head["players"]])
         notes = [f"注: 用时{minutes}分，名次和点数取自终局牌谱"
-                 + ("" if has_pt else "（这场服务端没给段位分）")]
+                 + ("" if has_pt else "，段位分未提供")]
         self._notifier(finish_text(mid, rows, focus, notes),
                        set(game["accounts"]), game["field"], mid)
 
@@ -2020,7 +2053,7 @@ class MahjongSoulWatcher:
         except Exception:
             after = {}
         if not before or not after:
-            return f"{nick} 名次不可得（段位分查不到）"
+            return f"{nick} 名次不可得，段位分未提供"
         # live list 没命中时不知道三人/四人场，靠"哪条段位动了"反推，
         # 默认场名那一档排在前面。
         order = [("rank", "pt"), ("rank3", "pt3")]

@@ -758,7 +758,7 @@ class ThGameSession:
                 if not self._err_pushed and not self.seen:
                     self._err_pushed = True
                     await self._emit(
-                        f"#{self.mid} 观战连接异常（{self.conn_err}），后台会持续重试。"
+                        f"#{self.mid} 观战连接异常，原因: {self.conn_err}，后台会持续重试。"
                     )
             else:
                 # 干净的空响应有两种可能：这一局刚打完、下一局还没开（牌流里
@@ -776,7 +776,7 @@ class ThGameSession:
             await asyncio.sleep(self.REFRESH)
 
         if not self.finished:
-            await self._finish("", "跟踪超时（4 小时未见终局）")
+            await self._finish("", "跟踪超时，4 小时未见终局")
 
     async def _in_list(self) -> bool:
         """这局还在不在段位房列表；回调可以是同步或 async 的。"""
@@ -897,7 +897,7 @@ class ThWatcher:
     END_GRACE = 3          # 连续 3 轮查不到才算散场，避免一次网络抖动误报
     GAME_TTL = 6 * 3600.0  # 超过 6 小时还挂着的当僵尸清掉
     LISTED_TTL = 240.0     # 列表快照超过 4 分钟就不给会话当依据
-    SAMPLE_MAX = 4         # 每轮最多替几场去碰一次牌流
+    SAMPLE_MAX = 10        # 每轮并发替几场碰一次牌流（并发，不是串行累加）
     SAMPLE_TIMEOUT = 10.0  # 单次订阅最长等待
 
     def __init__(self, notifier, lobbies=("1",), on_new_game=None):
@@ -1059,22 +1059,35 @@ class ThWatcher:
             logger.warning(f"[th] 自动播报回调失败: {e}")
 
     def _sample(self) -> None:
-        """给在打的订阅对局碰一次牌流，只记录不播报（散场的名次靠它）。"""
-        games = list(self._games.values())
+        """给在打的订阅对局碰一次牌流，只记录不播报（散场的名次靠它）。
+
+        一场一条独立短连接，放在一个 event loop 里并发跑：一轮耗时约等于最慢
+        那一场，而不是 N 场串行累加。旧版用 asyncio.run 逐场等，SAMPLE_MAX 场
+        最坏堵 SAMPLE_MAX*10 秒，场一多就把列表轮询一起拖慢，散场窗口更容易错过。
+        """
+        games = [st for st in self._games.values() if not st.get("owari")]
         if not games:
             return
         n = min(self.SAMPLE_MAX, len(games))
-        for i in range(n):
-            st = games[(self._rr + i) % len(games)]
-            if st.get("owari"):
-                continue        # 已经拿到全场精算点位的不用再碰
-            try:
-                res = asyncio.run(watch_once(st["wg"], timeout=self.SAMPLE_TIMEOUT))
-            except Exception as e:
-                st["sample_err"] = f"{type(e).__name__}"
+        batch = [games[(self._rr + i) % len(games)] for i in range(n)]
+        self._rr += n
+        try:
+            results = asyncio.run(self._sample_batch(batch))
+        except Exception as e:
+            self.last_error = f"采样批次失败: {type(e).__name__}"
+            return
+        for st, res in zip(batch, results):
+            if isinstance(res, Exception):
+                st["sample_err"] = f"{type(res).__name__}"
                 continue
             self._record(st, res)
-        self._rr += n
+
+    async def _sample_batch(self, batch: list) -> list:
+        """并发碰一批牌流；单场异常不拖垮整批（return_exceptions）。"""
+        return await asyncio.gather(
+            *(watch_once(st["wg"], timeout=self.SAMPLE_TIMEOUT) for st in batch),
+            return_exceptions=True,
+        )
 
     @staticmethod
     def _record(st: dict, res: dict) -> None:
@@ -1088,9 +1101,16 @@ class ThWatcher:
                     st["owari"] = str(ev["owari"])
                     st["owari_ts"] = time.time()
 
+    FINAL_PROBES = 3        # 散场收尾多碰几次，owari 生成有先后
+    FINAL_PROBE_GAP = 8.0   # 每次重采间隔
+
     def _final_probe(self, st: dict) -> None:
-        """散场那一刻再碰两次：收尾窗口只有那么一会儿，错过就只能报旧点数。"""
-        for _ in range(2):
+        """散场那一刻连碰几次：收尾窗口只有那么一会儿，错过就只能报旧点数。
+
+        owari 是最后一手 AGARI 带出来的，服务端生成有先后，碰一次没有就短等
+        再碰。次数和间隔都收着，避免把 watcher 线程堵太久拖慢其他场的轮询。
+        """
+        for _ in range(self.FINAL_PROBES):
             try:
                 res = asyncio.run(watch_once(st["wg"], timeout=self.SAMPLE_TIMEOUT))
             except Exception:
@@ -1098,7 +1118,7 @@ class ThWatcher:
             self._record(st, res)
             if st.get("owari"):
                 return
-            if self._stop.wait(10.0):
+            if self._stop.wait(self.FINAL_PROBE_GAP):
                 return
 
     # ---- 文案 ----

@@ -570,9 +570,9 @@ class MsGameSession:
         try:
             auth = await asyncio.to_thread(self.client.get_observe_auth, self.uuid)
         except MSRpcError as e:
-            self.note = f"观战获取失败（code={e.code}）"
+            self.note = f"观战获取失败，code={e.code}"
         except Exception as e:
-            self.note = f"观战获取失败（{type(e).__name__}）"
+            self.note = f"观战获取失败，原因: {type(e).__name__}"
         else:
             token = auth.get("token") or ""
             stream, head, err = await open_observe(auth.get("location", ""), token)
@@ -582,7 +582,7 @@ class MsGameSession:
                 self.apply_head(head)
                 self.mode = "live"
                 return True
-            self.note = f"观战节点接入失败（{err}）"
+            self.note = f"观战节点接入失败，原因: {err}"
         logger.info(f"[ms-live] #{self.mid} {self.note}")
         await self._emit(
             f"#{self.mid} {self.note}，改用牌谱回放；"
@@ -650,10 +650,10 @@ class MsGameSession:
             stream, head, err = await open_observe(auth.get("location", ""),
                                                    auth.get("token") or "")
         except Exception as e:
-            self.note = f"重连失败（{type(e).__name__}）"
+            self.note = f"重连失败，原因: {type(e).__name__}"
             return False
         if stream is None:
-            self.note = f"重连失败（{err}）"
+            self.note = f"重连失败，原因: {err}"
             return False
         await self._close_stream()
         self._stream = stream
@@ -800,9 +800,9 @@ class MsGameSession:
         if not self.finished:
             self.finished = True
             await self._emit(
-                f"#{self.mid} 跟踪超时（{int(self.MAX_LIFE // 3600)} 小时），"
-                "牌谱不可读"
-                + (f"（{last_err}）" if last_err else "") + "，已停止跟踪。"
+                f"#{self.mid} 跟踪超时，{int(self.MAX_LIFE // 3600)} 小时未读到牌谱，"
+                "已停止跟踪"
+                + (f"，原因: {last_err}" if last_err else "") + "。"
             )
 
     async def _finish_record(self, rec: dict, hands: list[dict]) -> None:

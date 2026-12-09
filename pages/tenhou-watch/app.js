@@ -811,7 +811,7 @@ async function reportRun() {
   try {
     const d = await API.post("/api/report/run", { session: currentSession });
     if (d.image) out.innerHTML = `<img class="report-img" src="${d.image}" alt="PT 变动榜">`;
-    else out.textContent = d.text || "（报告为空：尚无历史快照，启用定时或稍后再试）";
+    else out.textContent = d.text || "报告为空：尚无历史快照，启用定时或稍后再试";
   } catch (e) { out.textContent = "生成失败：" + (e.message || e); toast(e.message, "error"); }
 }
 

@@ -31,7 +31,7 @@
   wglog <码或链接>  查询天凤牌谱详情
 
   ctset <玩家名> [节点] <文案>  设定制文案；节点 start/round/big/finish，省略为 finish
-  ctdel <玩家名> [节点]        删定制文案（省略节点删全部）
+  ctdel <玩家名> [节点]        删定制文案，省略节点则删除全部
   ctl                          列出本群定制文案
   report                       立即出本群 PT 日/周/月图片榜
 """
@@ -113,9 +113,9 @@ msaddc <比赛号>          登记比赛场，wg 可跟踪、订阅玩家在该�
 msdelc <比赛号>          取消登记比赛场
 
 ctset <玩家名> [节点] <文案>  设定制文案：start/round/big/finish，省略为 finish
-ctdel <玩家名> [节点]         删定制文案（省略节点删全部）
+ctdel <玩家名> [节点]         删定制文案，省略节点则删除全部
 ctl                           列出本群定制文案
-report                        立即出本群 PT 日/周/月图片榜（定时报告在配置里开）
+report                        立即出本群 PT 日/周/月图片榜，定时报告在配置里开启
 """
 
 
@@ -123,6 +123,18 @@ PLUGIN_NAME = "astrbot_plugin_tenhou_majsoul_watch"
 STATE_FILE_NAME = "sub_state.json"
 # 登记的比赛场上限：每场每轮要 2 个 RPC（直播列表 + 牌谱索引），别让人一次登记几十个
 MS_CONTEST_LIMIT = 5
+
+# 终局播报质量分级：2=真实名次点数（观战流/owari/牌谱），1=兜底降级（无名次或旧点数）。
+# 去重按质量比较：低质量先播不占死坑，允许后面的完整版再播一次覆盖。
+_END_DEGRADED_MARKS = (
+    "无终局结算", "无名次", "名次和点数未提供", "名次不可得",
+    "点数为最后一次小局结算值", "无点位", "段位分变化",
+)
+
+
+def finish_quality(text: str) -> int:
+    """判一条终局播报的质量等级，供去重比较用。"""
+    return 1 if any(m in (text or "") for m in _END_DEGRADED_MARKS) else 2
 
 
 def _plugin_data_dir() -> str:
@@ -141,12 +153,21 @@ def _plugin_data_dir() -> str:
     return path
 
 
-@register(PLUGIN_NAME, "SR3MP", "天凤/雀魂云观战", "3.15.4")
+@register(PLUGIN_NAME, "SR3MP", "天凤/雀魂云观战", "3.15.7")
 class TenhouWatch(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
         # 保留配置对象给 WebUI 读写（Star 基类不保存 config）
         self.config = config
+        # 同时常驻的自动观战流上限：天凤/雀魂各一份，超出才降级到采样/牌谱收终局。
+        # 每场一条独立长连接，调大直接多吃连接和内存，按机子的余量给。
+        perf_cfg = (config or {}).get("perf") or {}
+        try:
+            max_auto = int(perf_cfg.get("max_auto_watch", 20) or 20)
+        except (TypeError, ValueError):
+            max_auto = 20
+        self._TH_MAX_AUTO = max(1, min(100, max_auto))
+        self._MS_MAX_AUTO = self._TH_MAX_AUTO
         # PT 定时报告配置（默认关闭，避免未经确认就往群里发东西）
         rp_cfg = (config or {}).get("report") or {}
         self._report_enabled = bool(rp_cfg.get("enabled", False))
@@ -162,7 +183,7 @@ class TenhouWatch(Star):
         # 天凤订阅: session_id → {"players": set, "enabled": bool, "filters": list}
         self._subs: dict[str, dict] = {}
         # 已经自动播报过终局的 WG 码，防重复：session → {完整WG码: 时间}
-        self._th_ends_seen: dict[str, dict[str, float]] = {}
+        self._th_ends_seen: dict[str, dict[str, tuple]] = {}   # mid → (时间, 质量)
         # 每场订阅对局的常驻牌流（不推局内消息，只为拿到终局名次和点位）
         self._th_auto: dict[str, ThGameSession] = {}
         # 天凤自动播报：订阅玩家开局/散场推一条，逐局仍只有 wg 那几场会播
@@ -212,7 +233,7 @@ class TenhouWatch(Star):
         self._ms_auto: dict[str, MsGameSession] = {}
         # 已经播过终局的四位码：session → {码: 时间}。订阅散场和 wg 会话会盯同一场，
         # 谁先播谁占坑，另一路补的那条直接丢掉。
-        self._ms_ends_seen: dict[str, dict[str, float]] = {}
+        self._ms_ends_seen: dict[str, dict[str, tuple]] = {}   # mid → (时间, 质量)
         self._ms_starts_seen: dict[str, dict[str, float]] = {}
         # 雀魂直播列表缓存（拉一次要发十几个请求，60 秒内复用）
         self._ms_live: Optional[list[dict]] = None
@@ -355,7 +376,7 @@ class TenhouWatch(Star):
         if not self._ms_client.has_credentials:
             head = "未配置雀魂账号，昵称反查只能用牌谱屋"
         elif not self._ms_client.authed:
-            head = "雀魂未登录（" + (self._ms_client.last_error or "原因未知") + "）"
+            head = "雀魂未登录，原因: " + (self._ms_client.last_error or "原因未知")
         else:
             head = "已登录，但官方昵称搜索没命中"
         reason = koromo_blocked_reason()
@@ -549,32 +570,58 @@ class TenhouWatch(Star):
 
     _TH_SEEN_TTL = 6 * 3600.0
 
-    def _th_mark(self, store: dict, session: str, wg: str) -> None:
-        """记下"这个群已经播过这场的开局/终局"，顺手清掉过期条目。"""
+    @staticmethod
+    def _seen_ts(val) -> float:
+        """去重值兼容旧的时间戳浮点与新的 (时间戳, 质量) 二元组。"""
+        return val[0] if isinstance(val, (tuple, list)) else (val or 0)
+
+    @staticmethod
+    def _seen_quality(val) -> int:
+        return val[1] if isinstance(val, (tuple, list)) else 2
+
+    def _th_mark(self, store: dict, session: str, wg: str, quality: int = 2) -> None:
+        """记下"这个群已经播过这场的终局"及其质量，顺手清掉过期条目。
+
+        同场重播时只在质量更高时升级记录：低质量先占坑不挡后续的完整版。
+        """
         wg = str(wg or "").upper()
         if not wg:
             return
         d = store.setdefault(session, {})
         now = time.time()
-        for k in [k for k, ts in d.items() if now - ts > self._TH_SEEN_TTL]:
+        for k in [k for k, v in d.items() if now - self._seen_ts(v) > self._TH_SEEN_TTL]:
             d.pop(k, None)
-        d[wg] = now
+        prev = d.get(wg)
+        if prev is not None and quality < self._seen_quality(prev):
+            quality = self._seen_quality(prev)   # 别让低质量覆盖高质量的记录
+        d[wg] = (now, quality)
 
-    def _th_marked(self, store: dict, session: str, wg: str) -> bool:
+    def _th_marked(self, store: dict, session: str, wg: str,
+                   min_quality: int = 1) -> bool:
+        """是否已播过这场，且质量不低于 min_quality。
+
+        默认 min_quality=1（播过就算），调用点在只认完整版时传 2。
+        """
         wg = str(wg or "").upper()
         d = store.get(session) or {}
-        return bool(wg) and time.time() - d.get(wg, 0) < self._TH_SEEN_TTL
+        if not wg or wg not in d:
+            return False
+        val = d[wg]
+        if time.time() - self._seen_ts(val) >= self._TH_SEEN_TTL:
+            return False
+        return self._seen_quality(val) >= min_quality
 
     def _th_make_push(self, session: str, wg: str = ""):
         async def push(text: str) -> None:
             sub = self._subs.get(session)
             if sub and not sub.get("enabled", True):
                 return
-            # 终局只播一次：会话、自动跟踪、散场采样谁先到谁占这个坑
+            # 终局去重按质量：同场已播过更完整的就不播；本条更完整就覆盖重播一次
             if wg and is_finish_text(text):
-                if self._th_marked(self._th_ends_seen, session, wg):
+                q = finish_quality(text)
+                if self._th_marked(self._th_ends_seen, session, wg, min_quality=q):
                     return
-                self._th_mark(self._th_ends_seen, session, wg)
+                self._th_mark(self._th_ends_seen, session, wg, quality=q)
             await self._push(session, text)
 
         return push
@@ -623,8 +670,6 @@ class TenhouWatch(Star):
         want = str(wg or "").upper()
         games = await self._th_recent_games()
         return any(str(g.get("wg", "")).upper() == want for g in games)
-
-    _TH_MAX_AUTO = 8
 
     def _th_new_game(self, game: dict) -> None:
         """watcher 线程发现一场新的订阅对局：到主循环给它挂一条常驻牌流。"""
@@ -684,12 +729,13 @@ class TenhouWatch(Star):
             filters = sub.get("filters") or []
             if filters and rule_name and not any(f in rule_name for f in filters):
                 continue
-            if self._th_marked(self._th_ends_seen, session, wg):
+            text = end_render(mid, p, players)
+            q = finish_quality(text)
+            if self._th_marked(self._th_ends_seen, session, wg, min_quality=q):
                 continue
-            self._th_mark(self._th_ends_seen, session, wg)
+            self._th_mark(self._th_ends_seen, session, wg, quality=q)
             try:
-                asyncio.run_coroutine_threadsafe(
-                    self._push(session, end_render(mid, p, players)), loop)
+                asyncio.run_coroutine_threadsafe(self._push(session, text), loop)
             except Exception as e:
                 logger.warning(f"[th] 自动终局推送失败: {e}")
 
@@ -1001,9 +1047,10 @@ class TenhouWatch(Star):
             elif actor and not name_hit(actor, self._focus_names(session)):
                 continue
             if mid and is_finish_text(text):
-                if self._ms_end_covered(session, mid):
+                q = finish_quality(text)
+                if self._ms_end_covered(session, mid, min_quality=q):
                     continue
-                self._ms_mark(self._ms_ends_seen, session, mid)
+                self._ms_mark(self._ms_ends_seen, session, mid, quality=q)
             elif mid and "【对局开始】" in text:
                 if self._ms_marked(self._ms_starts_seen, session, mid):
                     continue
@@ -1022,9 +1069,13 @@ class TenhouWatch(Star):
     # ==================================================================
     #  天凤自动播报（订阅玩家开局/散场）
     # ==================================================================
-    def _th_end_covered(self, session: str, wg: str) -> bool:
-        """这场的终局已播过、或马上会由 wg 会话/常驻牌流播：别再补一条。"""
-        if self._th_marked(self._th_ends_seen, session, wg):
+    def _th_end_covered(self, session: str, wg: str, min_quality: int = 1) -> bool:
+        """这场的终局已按给定质量播过、或马上会由 wg 会话/常驻牌流播：别再补一条。
+
+        常驻流/wg 会话在场时仍视为"会被完整播"，挡掉散场采样的降级版；
+        但纯历史记录按质量比，降级先播过不代表完整版不能补。
+        """
+        if self._th_marked(self._th_ends_seen, session, wg, min_quality=min_quality):
             return True
         up = str(wg or "").upper()
         if any(s.wg_id.upper() == up
@@ -1053,9 +1104,10 @@ class TenhouWatch(Star):
             if filters and rule_name and not any(f in rule_name for f in filters):
                 continue
             if wg and is_finish_text(text):
-                if self._th_end_covered(session, wg):
+                q = finish_quality(text)
+                if self._th_end_covered(session, wg, min_quality=q):
                     continue
-                self._th_mark(self._th_ends_seen, session, wg)
+                self._th_mark(self._th_ends_seen, session, wg, quality=q)
             try:
                 asyncio.run_coroutine_threadsafe(self._push(session, text), loop)
             except Exception as e:
@@ -1074,28 +1126,37 @@ class TenhouWatch(Star):
     _MS_SEEN_TTL = 6 * 3600.0
 
     def _ms_seen(self, store: dict, session: str, mid: str,
-                 mark: bool = False) -> bool:
+                 mark: bool = False, quality: int = 2,
+                 min_quality: int = 1) -> bool:
         mid = str(mid or "").lower()
         if not mid:
             return False
         now = time.time()
         if not mark:
-            return now - store.get(session, {}).get(mid, 0) < self._MS_SEEN_TTL
+            val = store.get(session, {}).get(mid)
+            if val is None:
+                return False
+            return (now - self._seen_ts(val) < self._MS_SEEN_TTL
+                    and self._seen_quality(val) >= min_quality)
         d = store.setdefault(session, {})
-        for k in [k for k, ts in d.items() if now - ts > self._MS_SEEN_TTL]:
+        for k in [k for k, v in d.items() if now - self._seen_ts(v) > self._MS_SEEN_TTL]:
             d.pop(k, None)
-        d[mid] = now
+        prev = d.get(mid)
+        if prev is not None and quality < self._seen_quality(prev):
+            quality = self._seen_quality(prev)   # 低质量不覆盖高质量记录
+        d[mid] = (now, quality)
         return True
 
-    def _ms_mark(self, store: dict, session: str, mid: str) -> None:
-        self._ms_seen(store, session, mid, mark=True)
+    def _ms_mark(self, store: dict, session: str, mid: str, quality: int = 2) -> None:
+        self._ms_seen(store, session, mid, mark=True, quality=quality)
 
-    def _ms_marked(self, store: dict, session: str, mid: str) -> bool:
-        return self._ms_seen(store, session, mid)
+    def _ms_marked(self, store: dict, session: str, mid: str,
+                   min_quality: int = 1) -> bool:
+        return self._ms_seen(store, session, mid, min_quality=min_quality)
 
-    def _ms_end_covered(self, session: str, mid: str) -> bool:
-        """这场的终局已播过、或 wg 会话正盯着（它自己会播）：别再补一条。"""
-        if self._ms_marked(self._ms_ends_seen, session, mid):
+    def _ms_end_covered(self, session: str, mid: str, min_quality: int = 1) -> bool:
+        """这场的终局已按给定质量播过、或 wg 会话正盯着（它自己会播）：别再补一条。"""
+        if self._ms_marked(self._ms_ends_seen, session, mid, min_quality=min_quality):
             return True
         s = (self._ms_sessions.get(session) or {}).get(str(mid or "").lower())
         return bool(s) and not s.finished
@@ -1108,9 +1169,10 @@ class TenhouWatch(Star):
             if mid:
                 # 同一场的开局/终局，订阅散场和 wg 会话各播一次就算重了
                 if is_finish_text(text):
-                    if self._ms_marked(self._ms_ends_seen, session, mid):
+                    q = finish_quality(text)
+                    if self._ms_marked(self._ms_ends_seen, session, mid, min_quality=q):
                         return
-                    self._ms_mark(self._ms_ends_seen, session, mid)
+                    self._ms_mark(self._ms_ends_seen, session, mid, quality=q)
                 elif "【对局开始】" in text:
                     if self._ms_marked(self._ms_starts_seen, session, mid):
                         return
@@ -1118,8 +1180,6 @@ class TenhouWatch(Star):
             await self._push(session, text)
 
         return push
-
-    _MS_MAX_AUTO = 8
 
     def _ms_new_game(self, game: dict) -> None:
         """watcher 线程发现一场新的订阅对局：到主循环给它挂一条常驻观战流。"""
@@ -1479,10 +1539,10 @@ class TenhouWatch(Star):
         if self._ms_client.authed:
             lines.append("雀魂登录: 已认证")
         elif not self._ms_client.has_credentials:
-            lines.append("（未配置雀魂账号：无法监控对局，昵称反查仅牌谱屋可用，请在插件配置中填写账号）")
+            lines.append("雀魂账号: 未配置，无法监控对局，昵称反查仅牌谱屋可用，请在插件配置中填写账号")
         else:
             err = self._ms_client.last_error or "尚未完成登录"
-            lines.append(f"（雀魂未登录：{err}。账号已配置，会自动重试；也可发 wgstat 看状态）")
+            lines.append(f"雀魂账号: 已配置，登录失败，原因: {err}；会自动重试，可用 wgstat 查看状态")
 
         yield self._reply(event, "\n".join(lines))
 
@@ -1698,7 +1758,7 @@ class TenhouWatch(Star):
                     account_id = cands[0]["account_id"]
                     nickname = cands[0]["nickname"]
                 elif len(cands) > 1:
-                    lines = [f"昵称「{raw}」命中 {len(cands)} 个账号（牌谱屋无法区分服务器，可能含非国服）:"]
+                    lines = [f"昵称「{raw}」命中 {len(cands)} 个账号。牌谱屋无法区分服务器，结果可能含非国服:"]
                     for i, c in enumerate(cands, 1):
                         lvl = ms_level_text(c["rank"], c["pt"], c["max_pt"]) or c["rank"]
                         lines.append(f"{i}. {c['nickname']} | {lvl} | AID {c['account_id']}")
@@ -1827,7 +1887,7 @@ class TenhouWatch(Star):
                     yield self._reply(event, ms_format_pt(cands[0]))
                     return
                 if len(cands) > 1:
-                    lines = [f"昵称「{raw}」命中 {len(cands)} 个账号（牌谱屋无法区分服务器，可能含非国服）:"]
+                    lines = [f"昵称「{raw}」命中 {len(cands)} 个账号。牌谱屋无法区分服务器，结果可能含非国服:"]
                     for i, c in enumerate(cands, 1):
                         lvl = ms_level_text(c["rank"], c["pt"], c["max_pt"]) or c["rank"]
                         row = f"{i}. {c['nickname']} | {lvl}"
@@ -1928,7 +1988,7 @@ class TenhouWatch(Star):
             lines.append("雀魂登录: 已认证")
         else:
             err = self._ms_client.last_error or "未连接"
-            lines.append(f"雀魂登录: 未认证（{err}）")
+            lines.append(f"雀魂登录: 未认证，原因: {err}")
         lines.append(f"雀魂监控: {'运行中' if self._ms_watcher.running else '停止'}")
         games_all = self._ms_watcher.snapshot()
         games = [g for g in games_all if ms_aids & _aids(g.get("accounts"))]
@@ -1944,8 +2004,11 @@ class TenhouWatch(Star):
                 lines.append(f"  #{g['mid']} {g['field']} 始于{g['since']} {g['players']}")
         else:
             lines.append("雀魂进行中对局（本群）: 无")
-        if not self._ms_watcher.record_detail:
-            lines.append("雀魂牌谱权限: 不可用")
+        if self._ms_watcher._record_paused():
+            left = int(self._ms_watcher._record_pause_until - time.time())
+            lines.append(f"雀魂牌谱: 接口报错，暂停 {max(0, left)} 秒后重试")
+        elif self._ms_watcher._record_last_error:
+            lines.append(f"雀魂牌谱: 可读，上次错误: {self._ms_watcher._record_last_error}")
 
         yield self._reply(event, "\n".join(lines))
 
@@ -2170,7 +2233,7 @@ class TenhouWatch(Star):
         if not ranked and not contest:
             err = self._ms_client.last_error or "未登录/列表为空"
             yield self._reply(event,
-                f"未拉到雀魂直播列表（{err}）。\n"
+                f"未拉到雀魂直播列表，原因: {err}。\n"
                 "订阅的玩家开局仍会自动播报。"
             )
             return
