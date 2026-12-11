@@ -2027,11 +2027,9 @@ class MahjongSoulWatcher:
         if head is None:
             head = self._try_record(game["uuid"])
         if not head:
-            notes = [f"注: 用时{minutes}分，未接入实时观战流，终局牌谱暂不可读",
-                     "注: 以下仅为段位分变化，名次和点数未提供"]
-            notes += [self._pt_line(game, aid) for aid in sorted(game["accounts"])]
-            self._notifier(finish_text(mid, [], focus, notes),
-                           set(game["accounts"]), game["field"], mid)
+            # 没有完整牌谱就不发残缺终局：只有段位分、无名次点数的播报没有价值，
+            # 还会占掉去重坑，和随后观战流/牌谱补上的完整版撞成两条。
+            logger.info(f"[ms] 对局 {mid} 终局牌谱暂不可读，跳过播报，等后续补完整版")
             return
         has_pt = any(abs(float(p.get("grading_score") or 0.0)) > 1e-6
                      for p in head["players"])
@@ -2044,33 +2042,3 @@ class MahjongSoulWatcher:
         self._notifier(finish_text(mid, rows, focus, notes),
                        set(game["accounts"]), game["field"], mid)
 
-    def _pt_line(self, game: dict, aid: int) -> str:
-        """牌谱/观战流都没交代名次时，用这一局前后的段位分变化来讲。"""
-        before = game["start_pt"].get(aid) or {}
-        nick = self.watching.get(aid) or before.get("nickname") or str(aid)
-        try:
-            after = self.client.lookup_player(account_id=aid)
-        except Exception:
-            after = {}
-        if not before or not after:
-            return f"{nick} 名次不可得，段位分未提供"
-        # live list 没命中时不知道三人/四人场，靠"哪条段位动了"反推，
-        # 默认场名那一档排在前面。
-        order = [("rank", "pt"), ("rank3", "pt3")]
-        order.sort(key=lambda k: 0 if (k[0] == "rank3") == game["three"] else 1)
-        field = None
-        for rk, pk in order:
-            if after.get(rk) != before.get(rk):
-                field = (rk, pk)
-                break
-            b, a = before.get(pk), after.get(pk)
-            if b is not None and a is not None and a != b:
-                field = (rk, pk)
-                break
-        if field is None:
-            field = ("rank3", "pt3") if game["three"] else ("rank", "pt")
-        rk, pk = field
-        if after.get(rk) != before.get(rk):
-            return f"{nick} {before.get(rk)}→{after.get(rk)} {after.get(pk, 0)}"
-        delta = (after.get(pk) or 0) - (before.get(pk) or 0)
-        return f"{nick} {after.get(rk)} {after.get(pk, 0)} ({delta:+d})"

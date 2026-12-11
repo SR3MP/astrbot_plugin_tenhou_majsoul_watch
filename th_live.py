@@ -639,14 +639,18 @@ def end_rows(owari: str, names: list, scores: list = None) -> tuple:
     return [], []
 
 
-def end_render(mid: str, p: dict, focus=()) -> str:
+def end_render(mid: str, p: dict, focus=(), auto: bool = False) -> str:
     """按一份终局数据 + 本群订阅玩家渲染【对局完成】。
 
     ThGameSession 自己报终局、自动跟踪替各群报终局都走这里，保证两种入口
-    出来的格式一模一样。
+    出来的格式一模一样。auto=True 是自动订阅播报：只认 owari 真实终局，
+    拿不到就返回空串让调用方跳过，绝不发无名次/旧点数的残缺版（会和随后
+    补上的完整版重复）。手动围观仍按原样给降级反馈。
     """
     rows, notes = end_rows(p.get("owari", ""), p.get("names") or [],
                            p.get("scores") or [])
+    if auto and not p.get("owari"):
+        return ""
     if p.get("reason"):
         notes.append(f"注: {p['reason']}")
     if p.get("conn_err") and not p.get("seen"):
@@ -1053,6 +1057,8 @@ class ThWatcher:
                 self._games.pop(wg, None)
 
     def _notify(self, text: str, names: set, rule_name: str = "", wg: str = "") -> None:
+        if not text:
+            return
         try:
             self.notifier(text, names, rule_name, wg)
         except Exception as e:
@@ -1130,16 +1136,14 @@ class ThWatcher:
                                st.get("bits") or ())
 
     def _end_text(self, st: dict) -> str:
-        """散场就发统一的【对局完成】，格式和 wg 会话报的那条完全一样。"""
+        """散场发【对局完成】，只认 owari 真实终局；拿不到就不发，由常驻流/牌谱补。"""
         mid = short_id(st["wg"])
         names = st.get("s_names") or st["names"]
-        rows, _ = end_rows(st.get("owari", ""), names, sc_to_scores(st.get("sc", "")))
-        if rows:
-            notes = [] if st.get("owari") else [
-                "注: 无终局结算，点数为最后一次小局结算值，无点位"]
-            return finish_text(mid, rows, st.get("hits") or (), notes)
-        # 一个结算都没订到：宁可不报名次，也不拿列表里的名字编一个结果
-        return finish_text(mid, [], (),
-                           ["注: 无终局结算数据，无名次，可用 wglog <牌谱码> 查询"])
+        rows, _ = end_rows(st.get("owari", ""), names)
+        if not rows:
+            # 没有真实终局就不发残缺版：常驻流或牌谱很可能随后补上完整名次，
+            # 先发一条无名次的反而会占掉去重坑、或被完整版覆盖成两条。
+            return ""
+        return finish_text(mid, rows, st.get("hits") or (), [])
 
 
