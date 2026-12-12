@@ -194,23 +194,24 @@ def localize_broadcast(text: str, focus) -> str:
                 finish_at -= 1
 
     if finish_at >= 0:
-        heads = [ln for ln in lines[:finish_at] if ln.strip()]
-        keep = [ln for ln in heads if name_hit(ln, names)]
-        if not keep and heads:
-            # 全局播报最多摘两名主角，本群玩家可能排在更后面：按分数行给自己补一句
-            scores = []
-            for ln in lines[finish_at + 1:]:
-                sm = _SCORE_LINE_RE.match(ln.strip())
-                if sm:
-                    scores.append(sm.group(1).strip())
-            for place, nm in enumerate(scores, 1):
-                if name_hit(nm, names):
-                    fallback = end_headline(nm, place, len(scores))
-                    if fallback:
-                        keep = [fallback]
-                    break
-        # 补不出来就一条点评都不留：别把别群玩家的顺位点评当本群消息发
-        lines = keep + lines[finish_at:]
+        # 治本：点评按「本群订阅名单 + 分数行」重新生成，不再从全局截断后的
+        # 两行里筛。全局 finish_text 只留前 _MAX_HEADLINES 条，本群订阅的玩家
+        # 名次靠后就被砍掉，筛也捞不回来，这正是「订阅三人只报两人」的根因；
+        # 全局排序与本群可见名次不一致时还会导致顺序颠倒。
+        # 分数行是公开对局信息、四家都在，按它的降序即名次重新生成点评即可。
+        scores = []
+        for ln in lines[finish_at + 1:]:
+            sm = _SCORE_LINE_RE.match(ln.strip())
+            if sm:
+                scores.append(sm.group(1).strip())
+        heads = []
+        for place, nm in enumerate(scores, 1):
+            if name_hit(nm, names):
+                h = end_headline(nm, place, len(scores))
+                if h:
+                    heads.append(h)
+        # 本群一个订阅玩家都没命中就不留点评，绝不把别群玩家名当本群消息发
+        lines = heads + lines[finish_at:]
     return "\n".join(lines)
 
 
