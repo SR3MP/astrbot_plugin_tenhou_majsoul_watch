@@ -295,9 +295,12 @@ def _hule_lines(hu: dict, hand: dict, names: list[str],
     if hu["yiman"]:
         head += " 役满"
     lines = [head]
-    tiles = ms_tiles_compact(list(hu["hand"]) + ([hu["hu"]] if hu["hu"] else []))
+    # hand 是 13 张听牌型，hu 是所和牌：听牌型 Compact，所和牌单列末尾空格后，
+    # 让和牌形状一眼可见（与天凤播报同一格式）。赤5 服务端发 0p 原样保留。
+    tiles = ms_tiles_compact(hu["hand"])
+    win = hu["hu"]
     if tiles:
-        lines.append(f"手牌: {tiles}")
+        lines.append(f"手牌: {tiles}" + (f" {win}" if win else ""))
     ming = hu["ming"]
     bb = (hand.get("babei") or {}).get(hu["seat"])
     if bb:

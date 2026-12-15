@@ -436,6 +436,37 @@ def _format_hand(hai_str: str) -> str:
     return " ".join(parts)
 
 
+def _format_hand_with_win(hai_str: str, machi: str = "") -> str:
+    """天凤和牌手牌 → '听牌型 所和牌'，让和牌形状一眼可见。
+
+    天凤 AGARI 的 hai 是含所和牌的完整手牌，machi 标出其中哪张是所和牌（tid）。
+    从 hai 里去掉一张 machi 当听牌型，末尾用空格单独补上所和牌：
+    '234567m 567p 345s 77z' + machi=4m → '23567m 567p 345s 77z 4m'。
+    只去掉一张，保留其余同名牌；赤5 走 tile_name 显示成 0m/0p/0s。
+    """
+    tids = []
+    for t in (hai_str or "").split(","):
+        if t:
+            try:
+                tids.append(int(t))
+            except ValueError:
+                continue
+    win = ""
+    if machi:
+        try:
+            win_tid = int(machi)
+        except (TypeError, ValueError):
+            win_tid = -1
+        if win_tid >= 0:
+            if win_tid in tids:
+                tids.remove(win_tid)   # 只去掉一张，同名牌可能不止一张
+            win = tile_name(win_tid)
+    tenpai = _format_hand(",".join(str(x) for x in tids))
+    if tenpai and win:
+        return f"{tenpai} {win}"
+    return tenpai or win
+
+
 def _format_melds(m_str: str) -> str:
     """天凤副露数字码 → 牌面串，与雀魂同一口径：只列牌面，不带吃/碰/杠标签。
 
@@ -560,7 +591,7 @@ def format_agari_detail(ev: dict, names: list, seed: str = "") -> str:
         head += f" {limit}"
     lines = [head]
 
-    hand = _format_hand(ev.get("hai", ""))
+    hand = _format_hand_with_win(ev.get("hai", ""), ev.get("machi", ""))
     if hand:
         lines.append(f"手牌: {hand}")
     melds = _format_melds(ev.get("m", ""))
