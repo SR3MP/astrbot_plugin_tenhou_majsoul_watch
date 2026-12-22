@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import re
-import hashlib
 import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Optional
@@ -21,12 +20,9 @@ from .th_live import (
     format_agari_detail,
     format_ryuukyoku_detail,
     game_type_name,
+    sc_to_scores,
+    short_id,
 )
-
-
-def short_id(code: str) -> str:
-    return hashlib.md5(code.encode()).hexdigest()[:4]
-
 
 # =====================================================================
 #  牌谱 XML 解析（与实时观战流同一套文案）
@@ -102,14 +98,12 @@ class LogReplayParser:
                     cur = new_round()
                 # AGARI/RYUUKYOKU 的属性名与实时观战流一致，直接交给同一套渲染器
                 cur["ev"] = (tag, dict(el.attrib))
-                # 牌谱把结算挂在 AGARI/RYUUKYOKU 的 sc 上（百点单位）
-                vals = (el.get("sc") or "").split(",")
-                if len(vals) >= 8:
+                # 牌谱把结算挂在 AGARI/RYUUKYOKU 的 sc 上（百点单位），与实时流共用解析器
+                after = sc_to_scores(el.get("sc", ""))
+                if after:
+                    vals = (el.get("sc") or "").split(",")
                     cur["before"] = [_to_int(vals[i * 2]) * 100 for i in range(4)]
-                    scores = [
-                        (_to_int(vals[i * 2]) + _to_int(vals[i * 2 + 1])) * 100
-                        for i in range(4)
-                    ]
+                    scores = after
                     cur["after"] = list(scores)
                 if el.get("owari"):
                     owari = el.get("owari")

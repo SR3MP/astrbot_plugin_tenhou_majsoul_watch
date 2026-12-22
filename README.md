@@ -231,6 +231,12 @@ PT 报告
 - `websockets`
 - `Pillow`（PT 图片报告）
 
+维护与稳定性（v3.16.1）
+---
+- 订阅状态 `sub_state.json` 采用原子写（临时文件 + `os.replace`），异常中断不会写坏已有订阅；读取时自动跳过损坏条目，插件可正常启动。
+- 插件配置中的数字项（报告时刻、轮询间隔、观战上限）填错类型时回退默认值，不再导致插件加载失败或巡检中断。
+- 详细的版本变更见 `CHANGELOG.md`。
+
 ## 许可证
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)

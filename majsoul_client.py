@@ -19,7 +19,6 @@ import hashlib
 import hmac
 import json
 import re
-import ssl
 import threading
 import time
 import uuid
@@ -33,6 +32,7 @@ import websockets
 from astrbot.api import logger
 
 from .broadcast import finish_text, now_hm, rank_rows, room_start_text
+from .th_live import _ssl_ctx  # 与天凤共用同一份带完整证书校验的 TLS 上下文
 from .koromo_stats import (STABLE_MODES, stable_level_display, match_tier)
 from .ms.base import MSRPCChannel
 from .ms.rpc import Lobby, Route
@@ -172,22 +172,6 @@ def _warn_search_once(msg: str) -> None:
     if not _SEARCH_RPC_WARNED:
         _SEARCH_RPC_WARNED = True
         logger.warning(f"[ms] 官方昵称搜索不可用（昵称反查只剩牌谱屋/AID）: {msg}")
-
-
-def _ssl_ctx() -> ssl.SSLContext:
-    """带完整证书校验的 TLS 上下文。
-
-    旧版为了绕开精简镜像缺根证书，直接 CERT_NONE + 关 hostname 校验，
-    等于给中间人开门。这里保留默认校验，只额外补一份 certifi 的 CA bundle：
-    镜像是没装 ca-certificates 也能验通——补 CA，而不是放弃验证。
-    """
-    ctx = ssl.create_default_context()
-    try:
-        import certifi
-        ctx.load_verify_locations(certifi.where())
-    except Exception as e:      # 没有 certifi：系统根证书照样能验
-        logger.debug(f"[ms] 载入 certifi CA 失败，使用系统根证书: {e}")
-    return ctx
 
 
 def koromo_blocked_reason() -> str:

@@ -141,7 +141,7 @@ def _plugin_data_dir() -> str:
     return path
 
 
-@register(PLUGIN_NAME, "SR3MP", "天凤/雀魂云观战", "3.16.0")
+@register(PLUGIN_NAME, "SR3MP", "天凤/雀魂云观战", "3.16.1")
 class TenhouWatch(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
@@ -159,8 +159,14 @@ class TenhouWatch(Star):
         # PT 定时报告配置（默认关闭，避免未经确认就往群里发东西）
         rp_cfg = (config or {}).get("report") or {}
         self._report_enabled = bool(rp_cfg.get("enabled", False))
-        self._report_hour = max(0, min(23, int(rp_cfg.get("hour", 12) or 12)))
-        self._report_minute = max(0, min(59, int(rp_cfg.get("minute", 0) or 0)))
+        try:
+            self._report_hour = max(0, min(23, int(rp_cfg.get("hour", 12) or 12)))
+        except (TypeError, ValueError):
+            self._report_hour = 12
+        try:
+            self._report_minute = max(0, min(59, int(rp_cfg.get("minute", 0) or 0)))
+        except (TypeError, ValueError):
+            self._report_minute = 0
         self._report_task = None
         self._report_last_day = ""
         # 天凤: session_id → {WGID → 对局跟踪任务}（只有 wg 显式指定才会往里放）
@@ -207,7 +213,10 @@ class TenhouWatch(Star):
             password=str(ms_cfg.get("password", "")),
             token=str(ms_cfg.get("token", "")),
         )
-        poll = int(ms_cfg.get("poll_interval", 30) or 30)
+        try:
+            poll = max(1, int(ms_cfg.get("poll_interval", 30) or 30))
+        except (TypeError, ValueError):
+            poll = 30
         # 雀魂订阅: session_id → {"accounts": set, "enabled": bool, "filters": list}
         self._ms_subs: dict[str, dict] = {}
         self._ms_watcher = MahjongSoulWatcher(
@@ -306,8 +315,12 @@ class TenhouWatch(Star):
         # 把恢复的雀魂账号喂给轮询器，再拉起线程（线程一跑就会用到 self._loop）
         for sid, sub in self._ms_subs.items():
             for acc in sub.get("accounts", []):
-                if int(acc) not in self._ms_watcher.watching:
-                    self._ms_watcher.add(int(acc))
+                try:
+                    aid = int(acc)
+                except (TypeError, ValueError):
+                    continue
+                if aid not in self._ms_watcher.watching:
+                    self._ms_watcher.add(aid)
         self._ms_watcher.start()
         # 天凤：把各会话订阅的玩家名并成一个监听集合，开局/散场自动播报
         self._th_sync_watcher()
@@ -430,11 +443,20 @@ class TenhouWatch(Star):
         except Exception as e:
             logger.warning(f"[tenhou] 读取订阅状态失败: {e}")
             return
+        if not isinstance(raw, dict):
+            logger.warning("[tenhou] 订阅状态格式非法（顶层不是对象），忽略")
+            return
 
         subs = raw.get("th", {}) or {}
         ms_subs = raw.get("ms", {}) or {}
         ms_names = raw.get("ms_names", {}) or {}
         custom = raw.get("custom_text", {}) or {}
+        if not isinstance(subs, dict):
+            subs = {}
+        if not isinstance(ms_subs, dict):
+            ms_subs = {}
+        if not isinstance(ms_names, dict):
+            ms_names = {}
         _nodes = ("start", "round", "big", "finish")
         if isinstance(custom, dict):
             for sid, cmap in custom.items():
@@ -478,29 +500,35 @@ class TenhouWatch(Star):
                 if norm:
                     self._custom_text[str(sid)] = norm
         for sid, sub in subs.items():
-            players = set(sub.get("players", []))
+            if not isinstance(sub, dict):
+                continue
+            players = set(str(p) for p in (sub.get("players") or []) if p)
             if not players:
                 continue
-            self._subs[sid] = {
+            self._subs[str(sid)] = {
                 "players": players,
                 "enabled": bool(sub.get("enabled", True)),
-                "filters": list(sub.get("filters", [])),
+                "filters": list(sub.get("filters") or []),
             }
         for sid, sub in ms_subs.items():
-            accounts = set(sub.get("accounts", []))
+            if not isinstance(sub, dict):
+                continue
+            accounts = set(str(a) for a in (sub.get("accounts") or []) if a)
             contests = [int(c) for c in (sub.get("contests") or []) if str(c).isdigit()]
             # 只登记了比赛场的会话也要留住，否则重启后 wg 又找不到那些比赛
             if not accounts and not contests:
                 continue
-            self._ms_subs[sid] = {
+            self._ms_subs[str(sid)] = {
                 "accounts": accounts,
                 "enabled": bool(sub.get("enabled", True)),
-                "filters": list(sub.get("filters", [])),
+                "filters": list(sub.get("filters") or []),
                 "contests": contests,
             }
         # 恢复昵称（只认已订阅的账号），否则重启后推送里只剩一串数字
         for sid, sub in ms_subs.items():
-            for acc in sub.get("accounts", []):
+            if not isinstance(sub, dict):
+                continue
+            for acc in sub.get("accounts") or []:
                 try:
                     aid = int(acc)
                 except (TypeError, ValueError):
@@ -518,22 +546,32 @@ class TenhouWatch(Star):
         )
 
     def _save_state(self) -> None:
-        """把当前订阅写回磁盘。"""
+        """把当前订阅写回磁盘（临时文件 + 原子替换，避免中断损坏状态）。"""
+        tmp = self._state_file + ".tmp"
         try:
+            def _int_list(vals) -> list[int]:
+                out = []
+                for v in vals or []:
+                    try:
+                        out.append(int(v))
+                    except (TypeError, ValueError):
+                        continue
+                return sorted(out)
+
             th = {}
             for sid, sub in self._subs.items():
                 th[sid] = {
-                    "players": sorted(sub.get("players", [])),
+                    "players": sorted(str(p) for p in (sub.get("players") or []) if p),
                     "enabled": bool(sub.get("enabled", True)),
-                    "filters": list(sub.get("filters", [])),
+                    "filters": list(sub.get("filters") or []),
                 }
             ms = {}
             for sid, sub in self._ms_subs.items():
                 ms[sid] = {
-                    "accounts": sorted(sub.get("accounts", [])),
+                    "accounts": sorted(str(a) for a in (sub.get("accounts") or []) if a),
                     "enabled": bool(sub.get("enabled", True)),
-                    "filters": list(sub.get("filters", [])),
-                    "contests": sorted(int(c) for c in (sub.get("contests") or [])),
+                    "filters": list(sub.get("filters") or []),
+                    "contests": _int_list(sub.get("contests")),
                 }
             # 昵称只在订阅时拿得到，重启后要靠它显示，所以一并落盘
             names = {
@@ -543,13 +581,20 @@ class TenhouWatch(Star):
             custom = {
                 sid: dict(cmap) for sid, cmap in self._custom_text.items() if cmap
             }
-            with open(self._state_file, "w", encoding="utf-8") as f:
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(
                     {"th": th, "ms": ms, "ms_names": names, "custom_text": custom},
                     f, ensure_ascii=False, indent=2,
                 )
+            os.replace(tmp, self._state_file)
         except Exception as e:
             logger.warning(f"[tenhou] 保存订阅状态失败: {e}")
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
     # ==================================================================
     #  天凤对局跟踪（只在 wg 显式指定后启动）

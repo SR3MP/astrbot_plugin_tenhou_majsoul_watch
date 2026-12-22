@@ -566,17 +566,7 @@ class WatchWebAPI:
 
 
 def report_load(path: str) -> dict:
-    """读取 PT 历史快照（独立小函数，避免重复 import 主模块）。"""
-    if not path:
-        return {}
-    try:
-        import json
-        import os
-        if not os.path.exists(path):
-            return {}
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception as e:
-        logger.warning(f"[WebUI] 读取 history 失败: {e}")
-        return {}
+    """读取 PT 历史快照：复用主插件 report 模块的读取逻辑，避免重复实现。"""
+    from . import report as report_mod
+
+    return report_mod.load_history(path) if path else {}

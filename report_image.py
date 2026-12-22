@@ -13,6 +13,8 @@ from typing import Optional
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .report import _fmt_pt
+
 # 候选字体：容器里 wqy-zenhei 一定有，Noto 优先（更清晰）
 _FONT_CANDIDATES = (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -52,14 +54,6 @@ def _text_w(draw, text, font) -> int:
         return b[2] - b[0]
     except Exception:
         return len(str(text)) * 12
-
-
-def _fmt_pt(v) -> str:
-    try:
-        x = float(v)
-    except (TypeError, ValueError):
-        return "?"
-    return str(int(x)) if abs(x - round(x)) < 1e-6 else f"{x:.1f}"
 
 
 def render_report_png(reports: list, out_path: str, max_rows: int = 30) -> Optional[str]:

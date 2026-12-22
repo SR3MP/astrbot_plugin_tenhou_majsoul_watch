@@ -529,7 +529,7 @@ class MsGameSession:
             self._task = None
         if self._stream is not None:
             try:
-                asyncio.ensure_future(self._stream.close())
+                asyncio.ensure_future(quiet_close(self._stream))
             except Exception:
                 pass
             self._stream = None

@@ -1,7 +1,19 @@
 import asyncio
+import logging
 import websockets
 
 from .protocol_pb2 import Wrapper
+
+_log = logging.getLogger(__name__)
+
+
+def _log_hook_exception(task: asyncio.Task) -> None:
+    """消费 fire-and-forget hook 任务的异常，避免静默失败与未取回异常警告。"""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        _log.warning("MSRPC hook 异常: %s: %s", type(exc).__name__, exc)
 
 
 class MSRPCChannel:
@@ -52,7 +64,14 @@ class MSRPCChannel:
             except asyncio.CancelledError:
                 pass
         if self._ws is not None:
-            await self._ws.close()
+            try:
+                await self._ws.close()
+            except Exception:
+                pass  # 连接已断时关闭也可能抛错，不应阻断上层清理
+
+    def _spawn_hook(self, hook, data) -> None:
+        task = asyncio.create_task(hook(data))
+        task.add_done_callback(_log_hook_exception)
 
     async def dispatch_msg(self):
         try:
@@ -62,11 +81,11 @@ class MSRPCChannel:
                 if type_byte == 1:  # NOTIFY
                     wrapper = self.unwrap(msg[1:])
                     for hook in self._hooks.get(wrapper.name, []):
-                        asyncio.create_task(hook(wrapper.data))
+                        self._spawn_hook(hook, wrapper.data)
                 elif type_byte == 2:  # REQUEST
                     wrapper = self.unwrap(msg[3:])
                     for hook in self._hooks.get(wrapper.name, []):
-                        asyncio.create_task(hook(wrapper.data))
+                        self._spawn_hook(hook, wrapper.data)
                 elif type_byte == 3:  # RESPONSE
                     idx = int.from_bytes(msg[1:3], 'little')
                     if not idx in self._req_events:

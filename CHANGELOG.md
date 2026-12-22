@@ -1,5 +1,14 @@
 # 更新日志
 
+## v3.16.1 (2026-12-23)
+
+代码去重与鲁棒性加固，无功能变更：
+
+- 合并重复实现：`_ssl_ctx` 统一到 `th_live.py`，`_fmt_pt` 统一到 `report.py`，`short_id` / `sc_to_scores` 统一到 `th_live.py`，`web_api.report_load` 复用 `report.load_history`。
+- 状态持久化加固：`sub_state.json` 改为「临时文件 + `os.replace`」原子写，临时文件名带 pid/线程 id 防止并发覆盖；`_load_state` 校验顶层与订阅项类型、过滤非法比赛 ID，损坏文件不再导致插件加载失败。
+- 配置容错：`__init__` / `initialize` 对非法字符串配置（报告时刻、轮询间隔、观战上限）回退默认值。
+- 任务与异常管理：`ms/base.py` 为 hook 任务补异常日志与 close 容错，`ms_live.stop` 复用 `quiet_close`；天凤 `sc` 分数解析防越界；`report_load` 对非 dict 结果容错。
+
 ## v3.16.0 (2026-12-15)
 
 和牌播报的「手牌」改为听牌型 + 所和牌分列，让和牌形状一眼可见：末尾空格前是听牌型，空格后单列所和的那张牌。天凤、雀魂同一格式，赤5沿用 `0` 记法。
