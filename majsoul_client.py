@@ -184,7 +184,7 @@ def koromo_blocked_reason() -> str:
 #   221/222/223/224 三人 初心~雀圣   226 三人 雀杰~雀圣
 # 其余 101/102 与 201-227 中的多数值当前恒为空。保留全量遍历以覆盖冷门场，
 # 但结果会按 filter_id 记录场信息，不再依赖 GameConfig.category。
-LIVE_MODE_IDS = [101, 102] + list(range(201, 229))
+LIVE_MODE_IDS = [101, 102] + list(range(201, 229)) + [301, 302, 303, 304]
 # 新场探测区（2026-12-23「天外有天」启航季起）：不在旧 201~228 内的 filter_id。
 # 低频探测（每 10 分钟一轮），一旦某 fid 返回了对局就自动激活进常驻扫描，
 # 不盲目把每轮请求数翻倍，也不会漏掉官方新增的段位场。
@@ -192,9 +192,14 @@ EXTRA_LIVE_MODE_IDS = list(range(229, 241))
 EXTRA_PROBE_INTERVAL = 600.0
 
 # 「天外有天」(魂天段位专属新场，MR 积分体系) 的精确锚定表。
-# 线上抓到样本后把真实 filter_id / mode_id 填进来即可从「兜底识别」升级为精确识别。
-TIANWAI_FIDS: frozenset[int] = frozenset()
-TIANWAI_MODE_IDS: frozenset[int] = frozenset()
+# 2026-12-23 12 时（启航季开赛首日）CN 服实测：
+#   filter_id 302 → 四南天外有天  mode.mode=2  meta.mode_id=502  （32 行，全桌魂天）
+#   filter_id 304 → 三南天外有天  mode.mode=12 meta.mode_id=504  （17 行，全桌魂天）
+#   filter_id 301/303 请求不报 code 8（有效 filter）但当时无对局，按同组序列
+#   推断为四東/三東天外有天（mode_id 501/503）。
+#   filter_id 300、305-308 均报 code 8（无效），可见该场 filter 区间为 301-304。
+TIANWAI_FIDS: frozenset[int] = frozenset({301, 302, 303, 304})
+TIANWAI_MODE_IDS: frozenset[int] = frozenset({501, 502, 503, 504})
 
 # filter_id → 段位场。live list 是按场请求的，请求参数就是场身份，比拿各家段位
 # 猜可靠（段位房允许相邻段位同桌：玉之间坐满四个雀豪，按段位推断会念成金之间，
@@ -1387,7 +1392,7 @@ class MahjongSoulClient:
 
         每个 filter_id 只记一次：判场靠的是"请求哪个 fid 得到哪批局"，样本不用一直刷。
         """
-        if not live_list or filter_id in MS_LIVE_FID_FIELD:
+        if not live_list or filter_id in MS_LIVE_FID_FIELD or filter_id in TIANWAI_FIDS:
             return
         if filter_id in self._fid_logged:
             return
