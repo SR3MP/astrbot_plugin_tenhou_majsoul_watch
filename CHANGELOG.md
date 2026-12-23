@@ -1,5 +1,9 @@
 # 更新日志
 
+## v3.17.3 (2026-12-23)
+
+合规修复：`ms/base.py` 改用 `from astrbot.api import logger`，移除 Python 内置 `logging` 导入，符合 AstrBot 日志规范。
+
 ## v3.17.2 (2026-12-23)
 
 修复牌谱屋数据源（`sapk`）播报的三处显示/取数问题，**牌谱屋优先**的取数口径不变：

@@ -1,10 +1,9 @@
 import asyncio
-import logging
 import websockets
 
-from .protocol_pb2 import Wrapper
+from astrbot.api import logger
 
-_log = logging.getLogger(__name__)
+from .protocol_pb2 import Wrapper
 
 
 def _log_hook_exception(task: asyncio.Task) -> None:
@@ -13,7 +12,7 @@ def _log_hook_exception(task: asyncio.Task) -> None:
         return
     exc = task.exception()
     if exc is not None:
-        _log.warning("MSRPC hook 异常: %s: %s", type(exc).__name__, exc)
+        logger.warning(f"MSRPC hook 异常: {type(exc).__name__}: {exc}")
 
 
 class MSRPCChannel:
