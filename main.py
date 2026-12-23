@@ -141,7 +141,25 @@ def _plugin_data_dir() -> str:
     return path
 
 
-@register(PLUGIN_NAME, "SR3MP", "天凤/雀魂云观战", "3.17.3")
+def _aid_set(items) -> set:
+    """把一串订阅 AID 统一成 int 集合。
+
+    状态文件里订阅账号是字符串（_save_state 写 str），运行时 msadd / Web 面板
+    加进去的是 int，旧版状态文件里则两种都可能有。凡是拿订阅账号跟协议里的整型
+    account_id 做交集之前都要先过这里，否则 str 与 int 永远不相交——v3.16.1 把
+    落盘和读盘统一成 str 后，_ms_notify 按 `subscribed & account_ids` 过滤会话
+    全部落空，重启后所有雀魂播报被静默跳过，表现就是"对局在跟踪、群里没消息"。
+    """
+    out = set()
+    for a in (items or ()):
+        try:
+            out.add(int(a))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+@register(PLUGIN_NAME, "SR3MP", "天凤/雀魂云观战", "3.17.5")
 class TenhouWatch(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
@@ -513,7 +531,8 @@ class TenhouWatch(Star):
         for sid, sub in ms_subs.items():
             if not isinstance(sub, dict):
                 continue
-            accounts = set(str(a) for a in (sub.get("accounts") or []) if a)
+            # 统一按 int 存：与协议里的 account_id 可比，省得读写状态后类型漂移
+            accounts = _aid_set(sub.get("accounts"))
             contests = [int(c) for c in (sub.get("contests") or []) if str(c).isdigit()]
             # 只登记了比赛场的会话也要留住，否则重启后 wg 又找不到那些比赛
             if not accounts and not contests:
@@ -1043,10 +1062,11 @@ class TenhouWatch(Star):
         for session, sub in self._ms_subs.items():
             if not sub.get("enabled", True):
                 continue
-            subscribed = set(sub.get("accounts", set()))
+            subscribed = _aid_set(sub.get("accounts"))
             if not subscribed:
                 continue
-            if account_ids and not (subscribed & account_ids):
+            want = _aid_set(account_ids)
+            if account_ids and not (subscribed & want):
                 continue
             filters = sub.get("filters") or []
             if filters and not any(f in (field or "") for f in filters):
@@ -1940,16 +1960,6 @@ class TenhouWatch(Star):
                 lines.append(f"  {s.brief()}")
         else:
             lines.append("天凤跟踪: 无")
-        def _aids(items) -> set:
-            """订阅账号可能是 int 也可能是 str，统一成 int 集合再比对。"""
-            out = set()
-            for a in (items or ()):
-                try:
-                    out.add(int(a))
-                except (TypeError, ValueError):
-                    pass
-            return out
-
         lines.append(f"天凤订阅: {len(sub['players'])} 人")
         f = sub.get("filters") or []
         lines.append(f"天凤筛选: {', '.join(f) if f else '不限'}")
@@ -1979,7 +1989,7 @@ class TenhouWatch(Star):
                 lines.append(f"  {s.brief()}")
         else:
             lines.append("雀魂跟踪: 无")
-        ms_aids = _aids(ms_sub.get("accounts"))
+        ms_aids = _aid_set(ms_sub.get("accounts"))
         lines.append(f"雀魂订阅: {len(ms_sub['accounts'])} 人")
         ms_f = ms_sub.get("filters") or []
         lines.append(f"雀魂筛选: {', '.join(ms_f) if ms_f else '不限'}")
@@ -1991,8 +2001,8 @@ class TenhouWatch(Star):
             lines.append(f"雀魂登录: 未认证，原因: {err}")
         lines.append(f"雀魂监控: {'运行中' if self._ms_watcher.running else '停止'}")
         games_all = self._ms_watcher.snapshot()
-        games = [g for g in games_all if ms_aids & _aids(g.get("accounts"))]
-        ms_uuid_aids = {str(g["uuid"]): _aids(g.get("accounts")) for g in games_all}
+        games = [g for g in games_all if ms_aids & _aid_set(g.get("accounts"))]
+        ms_uuid_aids = {str(g["uuid"]): _aid_set(g.get("accounts")) for g in games_all}
         ms_auto_all = [s for s in self._ms_auto.values() if not s.finished]
         ms_auto_mine = [s for s in ms_auto_all
                         if ms_aids & ms_uuid_aids.get(str(s.uuid), set())]
@@ -2239,7 +2249,7 @@ class TenhouWatch(Star):
             return
         session = str(event.session)
         sub = self._get_ms_sub(session)
-        accounts = set(sub.get("accounts") or [])
+        accounts = _aid_set(sub.get("accounts"))
         # 查比赛号就是为了拿四位码去 wg，顺手登记，省一次 msaddc
         note = self._ms_register_contest(sub, int(arg)) if by_id else ""
         filters = [] if by_id else ([arg] if arg else (sub.get("filters") or []))
