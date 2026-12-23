@@ -626,13 +626,11 @@ _TITLE_LINE = re.compile(
 )
 _BOLD_SCORE = re.compile(r"^(.*?) (-?\d+) -> (-?\d+)(（[+-]?\d+）)$")
 _BOLD_RANK = re.compile(r"^(.*?) (\d+(?:\([^)]*\))?)$")
-_BOLD_SEAT = re.compile(r"^(.*?) (\S+ \d+/\d+)$")
-# 牌谱屋数据源的座位行：`名字[|档位] 雀圣一 2966/4000|2966战|安豪2.15` / `名字 雀豪一`。
-# 名字单独加粗成 `**名字** 雀圣一|…` 时，QQ Markdown 会吞掉闭合 ** 后的空格，
-# 渲染成 `名字雀圣一…`（实测）。名字与段位合成一个加粗段即可保住中间的空格。
-# 段位部分只认"雀/魂开头的段位"或"N战"（避免误伤以名字开头的普通句子）。
-_BOLD_SEAT_BAR = re.compile(
-    r"^(\*\*.+?\*\*)(\|[^\s|]+)? ((?:[雀魂][^\s]*|\d+战)(?: [^\s]+)?)$")
+# 座位行（`名字[|档位] 雀圣一 2966/4000|2966战|安豪2.15`）不加粗整行：订阅玩家
+# 只粗名字本身，段位/PT/场次/安定保持普通文本。名字后紧跟的空格在 QQ Markdown
+# 里可能被吞（渲染成 `名字雀圣一`），用零宽空格挡在闭合 ** 与空格之间（见
+# `_GUARD_BOLD_SPACE`）；名字带 `|档位` 时闭合 ** 后是竖线，不受影响。
+_GUARD_BOLD_SPACE = re.compile(r"\*\* ")
 # 名字加粗与结果加粗会在名字和段位之间留下两个相邻的 ** 加粗段；
 # QQ Markdown 会把相邻加粗段之间那个空格吃掉，看着像"名字段位"黏在一起。
 # 合并成一个加粗段即可保住空格（**名** **段** → **名 段**）。
@@ -809,15 +807,6 @@ def _bold_result(line: str, focus) -> str:
     m = _BOLD_RANK.match(line)           # 名字 30600(131) / 雀圣三 3099/9000
     if m:
         return f"{m.group(1)} **{m.group(2)}**"
-    m = _BOLD_SEAT.match(line)           # 名字 雀豪一 1496/2800
-    if m:
-        # 名字和段位/PT 合成一个加粗段，避免加粗段后的空格被 QQ 吞掉
-        head = m.group(1).replace("**", "")
-        return f"**{head} {m.group(2)}**"
-    m = _BOLD_SEAT_BAR.match(line)       # 名字[|档位] 雀圣一|2966战|安豪2.15
-    if m:
-        head = (m.group(1) + (m.group(2) or "")).replace("**", "")
-        return f"**{head} {m.group(3)}**"
     return line
 
 
@@ -855,6 +844,7 @@ def _md_broadcast(text: str, focus) -> str:
             continue
         part = _bold_result(_bold_focus(part, focus), focus)
         part = _ADJ_BOLD.sub(" ", part)                  # 合并相邻加粗段，保住名字后的空格
+        part = _GUARD_BOLD_SPACE.sub("**" + _ZWSP + " ", part)
         if _STAT.match(part):
             out.append("> " + part)                   # 五率行：引用降权
         else:

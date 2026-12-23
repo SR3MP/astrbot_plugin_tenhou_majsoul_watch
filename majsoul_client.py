@@ -651,6 +651,20 @@ def ms_pt_text(rank: str, pt) -> str:
     return str(pt)
 
 
+def ms_mr_value(raw) -> int:
+    """协议里的 MR 是千分之一单位（1500000 = 1500），换成四位整数显示。
+
+    1500 为初始分；1500775 → 1501、1499906 → 1500，四舍五入到整数。
+    """
+    try:
+        v = int(raw or 0)
+    except (TypeError, ValueError):
+        return 0
+    if v <= 0:
+        return 0
+    return (v + 500) // 1000
+
+
 def ms_peak_mr_entries(items) -> list:
     """PeakMrItem / Account.PeakMrEntry 列表 → [{category, season_id, mr, rank, game_count}]。
 
@@ -665,7 +679,7 @@ def ms_peak_mr_entries(items) -> list:
             out.append({
                 "category": int(getattr(it, "category", 0) or 0),
                 "season_id": int(getattr(it, "season_id", 0) or 0),
-                "mr": int(getattr(it, "mr", 0) or 0),
+                "mr": ms_mr_value(getattr(it, "mr", 0)),
                 "rank": int(getattr(it, "rank", 0) or 0),
                 "game_count": int(getattr(it, "game_count", 0) or 0),
             })
@@ -693,14 +707,12 @@ def ms_pick_mr(entries, category=None, season_id=None):
 def ms_mr_text(final_mr, origin_mr) -> str:
     """终局括号里的 MR：`MR 1512 +12`；服务端没给 MR（非天外有天场）返回空串。
 
+    入参是协议原始值（千分之一），这里统一换算成四位整数再算差值。
     不写成 `MR 1512(+12)`：终局那行本来就有外层括号（`名字 45200(MR 1512 +12)`），
     内外两层括号会让播报解析（_SCORE_LINE_RE / 定制模板的行解析）对不上括号。
     """
-    try:
-        fm = int(final_mr or 0)
-        om = int(origin_mr or 0)
-    except (TypeError, ValueError):
-        return ""
+    fm = ms_mr_value(final_mr)
+    om = ms_mr_value(origin_mr)
     if fm <= 0:
         return ""
     if om <= 0 or om == fm:
@@ -1640,7 +1652,8 @@ class MahjongSoulClient:
             if not peak_mr and aid in mr_by_aid:
                 peak_mr = [{"category": int(meta.peak_category or 0),
                             "season_id": int(meta.peak_season_id or 0),
-                            "mr": mr_by_aid[aid], "rank": 0, "game_count": 0}]
+                            "mr": ms_mr_value(mr_by_aid[aid]),
+                            "rank": 0, "game_count": 0}]
             players.append({
                 "seat": idx,
                 "account_id": aid,
@@ -2302,7 +2315,7 @@ class MahjongSoulWatcher:
             return
         players = head["players"]
         # 天外有天场：终局括号列报 MR 收支（`MR 1512 +12`）；普通场仍报段位分变化
-        has_mr = any(int(p.get("final_mr") or 0) > 0 for p in players)
+        has_mr = any(ms_mr_value(p.get("final_mr")) > 0 for p in players)
         has_pt = any(abs(float(p.get("grading_score") or 0.0)) > 1e-6
                      for p in players)
         rows = rank_rows([(p.get("nickname") or "?",
