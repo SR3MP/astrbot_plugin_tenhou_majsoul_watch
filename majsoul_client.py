@@ -25,6 +25,7 @@ import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import websockets
@@ -49,6 +50,11 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 # 「官方 RPC 优先、牌谱屋兜底」，被拦时如实告诉用户改用 AID，
 # 而不是把"被反爬"伪装成"查无此人"。
 KOROMO_SHARDS = ("5", "1", "2", "4")
+# 单分片瞬时故障（SSL EOF/超时/5xx）的重试次数与间隔。
+# 实测 2026-12 起 1/2/4 号分片长期 502，只剩 5 号可用且频繁 SSL EOF/超时；
+# 单次失败就换分片等于白丢数据，所以先在原分片重试再换下一个。
+KOROMO_RETRY = 2
+KOROMO_RETRY_WAIT = 0.4
 KOROMO_SEARCH_TPL = "https://{sh}-data.amae-koromo.com/api/v2/{pl}/search_player/"
 # 牌谱屋统计接口（匿名可用，2026-11 实测三个分片都通；只有 player_records 要 token）
 # mode 必须可指定：安定段位与场次要按「单一场」的统计数据算（牌谱屋前端选中一个
@@ -223,6 +229,28 @@ def _http_json(url: str, timeout: float = 8.0):
     return json.loads(body)
 
 
+def _koromo_get(url: str, timeout: float = 8.0):
+    """牌谱屋 GET，瞬时故障原地重试；404/429 不重试直接抛出。
+
+    404 表示"这个 mode 没数据"，429 是反爬限流，重试都没意义；
+    SSL EOF、连接重置、超时、5xx 属于分片抖动，重试一次通常就通了。
+    """
+    last: Optional[Exception] = None
+    for attempt in range(KOROMO_RETRY + 1):
+        try:
+            return _http_json(url, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 429):
+                raise
+            last = e
+        except Exception as e:
+            last = e
+        if attempt < KOROMO_RETRY:
+            time.sleep(KOROMO_RETRY_WAIT * (attempt + 1))
+    assert last is not None
+    raise last
+
+
 def _koromo_search_player(pl: str, nickname: str) -> list:
     """牌谱屋按昵称搜索（pl=pl4/pl3），逐个分片试，命中即返回。
 
@@ -233,7 +261,7 @@ def _koromo_search_player(pl: str, nickname: str) -> list:
     quoted = urllib.parse.quote(nickname)
     for shard in KOROMO_SHARDS:
         try:
-            items = _http_json(KOROMO_SEARCH_TPL.format(sh=shard, pl=pl) + quoted)
+            items = _koromo_get(KOROMO_SEARCH_TPL.format(sh=shard, pl=pl) + quoted)
             _KOROMO_BLOCKED = ""
             return items or []
         except urllib.error.HTTPError as e:
@@ -252,42 +280,74 @@ def _koromo_search_player(pl: str, nickname: str) -> list:
     return []
 
 
+# 昵称 → 牌谱屋 pid 的成功结果缓存（TTL 1 小时）：同一个玩家不同 mode/场次
+# 复用，不必每次播报都重新 search_player（search 接口现在只剩 5 号分片可用且易抖）。
+# 只缓存成功结果，没搜到不缓存，下次还会再试。
+_KOROMO_PID_TTL = 3600.0
+_koromo_pid_cache: dict = {}
+
+
 def _koromo_pid(nickname: str, pl: str = "pl4") -> Optional[int]:
     """牌谱屋按昵称精确反查 ID（pl4 四人 / pl3 三人）；重名/失败返回 None。
 
     播报里的座位是游戏内昵称，取精确匹配的那条；pl3/pl4 的 id 是同一个账号 ID，
     默认走 pl4，三麻对局用 pl3（只打三麻的号在 pl4 下可能搜不到）。
+    成功结果按 (pl, 昵称) 缓存 1 小时，避免每场播报重复搜同一批人。
     """
+    key = f"{pl}|{nickname}"
+    now = time.time()
+    hit = _koromo_pid_cache.get(key)
+    if hit and now - hit[0] < _KOROMO_PID_TTL:
+        return hit[1]
     for item in _koromo_search_player(pl, nickname) or []:
         if item.get("nickname") == nickname and item.get("id"):
             try:
-                return int(item["id"])
+                pid = int(item["id"])
             except (TypeError, ValueError):
                 return None
+            if len(_koromo_pid_cache) > 1024:
+                _koromo_pid_cache.clear()
+            _koromo_pid_cache[key] = (now, pid)
+            return pid
     return None
 
 
 def _koromo_stats(pid: int, ep: str = "player_stats",
-                  mode: str = KOROMO_MODE_ALL, pl: str = "pl4") -> dict:
+                  mode: str = KOROMO_MODE_ALL, pl: str = "pl4") -> Optional[dict]:
     """拉牌谱屋统计（匿名可用），逐个分片试。
 
     ep = player_stats（场数/顺位/段位）或 player_extended_stats（和铳副立）。
     pl = pl4（四人）/ pl3（三人）：三麻的 mode 是 21-26，用 pl4 查一律 404。
     mode 默认多场组合（给五率用）；取场次/算安定必须传单一 mode。
-    返回 data 字典；全失败返回 {}。tag 按小时、ts 按毫秒，和牌谱屋前端一致。
+    返回 data 字典；{} 表示牌谱屋明确没有这份数据（404/空体），
+    None 表示全部分片都请求失败（网络/5xx），调用方据此区分"没打过"和"没查到"。
+    tag 按小时、ts 按毫秒，和牌谱屋前端一致。
     """
     ts = int(time.time() * 1000)
     tag = int(time.time() // 3600)
+    answered = False          # 是否收到过"明确没有数据"的答复（404 / 空体）
     for shard in KOROMO_SHARDS:
         url = KOROMO_STATS_TPL.format(sh=shard, pl=pl, ep=ep,
                                       pid=pid, ts=ts, tag=tag, mode=mode)
         try:
-            data = _http_json(url, timeout=10)
-            if isinstance(data, dict):
-                return data.get("data", data) or {}
+            data = _koromo_get(url, timeout=10)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                answered = True
+            logger.debug(f"[koromo] {ep} 分片 {shard} HTTP {e.code}")
+            continue
         except Exception as e:
             logger.debug(f"[koromo] {ep} 分片 {shard} 失败: {e}")
-    return {}
+            continue
+        inner = data.get("data", data) if isinstance(data, dict) else data
+        if isinstance(inner, dict) and inner:
+            return inner
+        # HTTP 200 但 body 为空：可能是分片抽风返回了空壳，继续试下一个分片，
+        # 不能当成"查无此人"直接返回 {}（以前会在这里提前结束，白丢后面的分片）
+        answered = True
+        logger.debug(f"[koromo] {ep} 分片 {shard} 返回空数据")
+    # 有分片正常答了"没数据" → {}；全是网络/5xx 故障 → None（调用方别当没打过）
+    return {} if answered else None
 
 
 def _koromo_extended_rate(stats: dict) -> str:
@@ -313,6 +373,33 @@ def _koromo_extended_rate(stats: dict) -> str:
             # 牌谱屋返回的是小数比率（0.2257），要 ×100 才是百分数
             out.append(f"{mark}{v * 100:.2f}%")
     return " ".join(out)
+
+
+_RATE_FIELDS = ("顺", "和", "铳", "副", "立")
+
+
+def _rate_fields(text: str) -> dict:
+    """把 `顺2.38 和21.5% …` 拆成 {'顺': '顺2.38', …}，认不出的片段丢掉。"""
+    out = {}
+    for tok in str(text or "").split():
+        for k in _RATE_FIELDS:
+            if tok.startswith(k):
+                out[k] = tok
+                break
+    return out
+
+
+def merge_koromo_rates(koromo_text: str, fallback_text: str) -> str:
+    """五率合并：牌谱屋拿到的项优先，缺的项才用雀魂 fallback 补齐。
+
+    牌谱屋的顺位（player_stats）和和铳副立（player_extended_stats）是两个端点，
+    常见一个通一个挂（实测 extended SSL EOF 时只剩 `顺2.38`）。以前整段替换
+    会把雀魂完整的五率冲掉；这里逐项合并，既保持牌谱屋优先，又不让残缺数据上屏。
+    """
+    primary = _rate_fields(koromo_text)
+    backup = _rate_fields(fallback_text)
+    merged = (primary.get(k) or backup.get(k) for k in _RATE_FIELDS)
+    return " ".join(p for p in merged if p)
 
 
 # 段位编码规则（新）：level.id = mode*10000 + tier*100 + star
@@ -933,7 +1020,8 @@ class MahjongSoulClient:
             return {}
         try:
             return self._spawn(lambda: self._fetch_info(aid), 30)
-        except Exception:
+        except Exception as e:
+            logger.debug(f"[ms] lookup_player 失败 aid={aid}: {type(e).__name__}: {e}")
             # RPC 失败时回落牌谱屋（仅当给了昵称，能直接按昵称搜）
             if nickname:
                 koromo = self._koromo_lookup_nickname(nickname)
@@ -1016,29 +1104,41 @@ class MahjongSoulClient:
             all_mode = KOROMO_MODE_ALL_3 if three else KOROMO_MODE_ALL
             mode_stats: dict = {}
 
-            def _merged(one_mode: str) -> dict:
-                """一个 mode 的 stats + extended 合成一摊；取不到返回空字典。"""
+            def _merged(one_mode: str) -> Optional[dict]:
+                """一个 mode 的 stats + extended 合成一摊。
+
+                {}   = 牌谱屋明确没有这个 mode 的数据（可以回退组合统计）；
+                None = 请求故障，不知道有没有数据（不能拿组合口径冒充该场，
+                       否则场次/安定会把别的场混进来）。"""
                 st = _koromo_stats(pid, "player_stats", mode=one_mode, pl=pl)
+                if st is None:
+                    return None
                 if not st:
                     return {}
                 ext = _koromo_stats(pid, "player_extended_stats",
                                     mode=one_mode, pl=pl)
                 # 顺位均值 avg_rank 在 stats 里，和铳副立在 extended 里，合并成一摊。
                 # extended 的 count 是手数（几万），场次必须用 player_stats 的 count。
+                # ext 失败（None/{）时只回退到 stats 那半：五率缺的项由雀魂补齐。
                 out = dict(st)
-                out.update(ext or {})
+                if ext:
+                    out.update(ext)
                 out["count"] = st.get("count")
                 return out
 
             # 当前场的单一 mode 优先：牌谱屋前端选中一个 mode 才给该场的场数、
             # 五率与安定。组合口径会把各段位场累加（曾把玉场 29 战说成 277 战）。
+            merged: Optional[dict] = None
+            failed = False
             if mode:
                 one = _merged(str(mode))
                 if one:
                     mode_stats[str(mode)] = one
-            merged = mode_stats.get(str(mode)) if mode else None
-            if not merged:
-                # 该场牌谱屋不收录（银/铜/初心、比赛场）才回退组合统计
+                    merged = one
+                elif one is None:
+                    failed = True          # 单场请求故障，别退回组合统计凑数
+            if merged is None and not failed:
+                # 该场牌谱屋不收录（银/铜/初心、比赛场）或该场确实没数据才回退组合统计
                 merged = _merged(all_mode)
             if merged:
                 data = {"pid": pid, "stats": merged, "mode_stats": mode_stats}
@@ -1059,29 +1159,44 @@ class MahjongSoulClient:
         - 安定同样按该单一场数据算，且用该场自己的 delta（三麻 RANK_DELTA_3、
           基准 35000），不能用多场组合数据、也不能套别场的常量——否则金/王座的
           高得点会把玉场安定整体抬高，三麻套四人常量会算错。
-        - 五率行取牌谱屋扩展统计；取不到沿用原雀魂五率 rates。
+        - 五率行取牌谱屋扩展统计；牌谱屋缺的项用雀魂五率 rates 补齐。
         - 名字后缀 = 命中档位时 `|标签`（如 `|高手`），播报层拼成 `名字|高手 段位…`。
         - 顺带数段位里"雀豪一"几家，供功能3判断。
 
         查不到牌谱屋的座位原样保留雀魂 bits/rates，绝不编数。
         """
-        out_bits: list = []
-        out_rates: list = []
-        suffixes: list = []
-        haoyi = 0
-        for i, p in enumerate(players or []):
-            nick = p.get("nickname") if isinstance(p, dict) else None
-            bit = bits[i] if i < len(bits) else ""
-            rate = rates[i] if i < len(rates) else ""
+        players = list(players or [])
+
+        def _one(item):
+            nick, bit, rate = item
             try:
-                seg, rate_txt, suffix = self._seat_koromo_one(nick, bit, rate,
-                                                              field_mode)
+                return self._seat_koromo_one(nick, bit, rate, field_mode)
             except Exception as e:
                 # 一个座位的数据异常不能带崩整轮播报：这个座位退回雀魂数据即可
                 logger.warning(
                     f"[ms] 牌谱屋数据异常，座位回退雀魂数据: {nick} "
                     f"{type(e).__name__}: {e}")
-                seg, rate_txt, suffix = bit, rate, ""
+                return bit, rate, ""
+
+        tasks = []
+        for i, p in enumerate(players):
+            nick = p.get("nickname") if isinstance(p, dict) else None
+            bit = bits[i] if i < len(bits) else ""
+            rate = rates[i] if i < len(rates) else ""
+            tasks.append((nick, bit, rate))
+        if len(tasks) > 1:
+            # 每家最多三个 HTTP 往返，5 号分片偶发要重试；串行会把轮询线程拖住
+            # 几十秒。四家互不依赖，并行查，总耗时≈最慢那一家。
+            with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+                results = list(ex.map(_one, tasks))
+        else:
+            results = [_one(t) for t in tasks]
+        out_bits: list = []
+        out_rates: list = []
+        suffixes: list = []
+        haoyi = 0
+        for i, (seg, rate_txt, suffix) in enumerate(results):
+            bit = tasks[i][1]
             out_bits.append(seg)
             out_rates.append(rate_txt)
             suffixes.append(suffix)
@@ -1117,7 +1232,9 @@ class MahjongSoulClient:
         if stable_txt:
             seg += f"|{stable_txt}"
         tier = match_tier(stable_val, _TIERS) if _TIER_LABELS else ""
-        return seg, (_koromo_extended_rate(merged) or rate), (f"|{tier}" if tier else "")
+        # 牌谱屋优先、缺项用雀魂补齐：extended 端点挂了也不至于只剩一个"顺"
+        rate_txt = merge_koromo_rates(_koromo_extended_rate(merged), rate)
+        return seg, rate_txt, (f"|{tier}" if tier else "")
 
     def _stat_mode(self, account_id: int, mode: int) -> dict:
         """段位场统计里 mode 那一档；回包按账号缓存 20 分钟（和段位分同一口径）。"""
