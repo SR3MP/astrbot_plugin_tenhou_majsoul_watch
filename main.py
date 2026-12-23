@@ -23,7 +23,7 @@
   wg m<四位码>    雀魂那场的码带 m 前缀，例: wg m1a2b（雀魂码列表见 msls）
   wg <玩家名|WG码|大厅码>  同样可以指定要跟踪的天凤对局
   wg <雀魂UUID>   直接跟踪那场雀魂直播（四位码查不到时用它）
-  msls [场名|比赛号] 列出玉之间/王座之间/比赛场的可跟踪对局（含四位码）
+  msls [场名|比赛号] 列出玉之间/王座之间/天外有天/比赛场的可跟踪对局（含四位码）
   wg- [WGID]      取消跟踪
   wgon/wgoff      启用/禁用推送
   wginfo [WGID]   查询当前比分
@@ -141,7 +141,7 @@ def _plugin_data_dir() -> str:
     return path
 
 
-@register(PLUGIN_NAME, "SR3MP", "天凤/雀魂云观战", "3.16.1")
+@register(PLUGIN_NAME, "SR3MP", "天凤/雀魂云观战", "3.17.0")
 class TenhouWatch(Star):
     def __init__(self, context: Context, config=None):
         super().__init__(context)
@@ -1849,7 +1849,7 @@ class TenhouWatch(Star):
             yield self._reply(event,
                 f"当前雀魂筛选: {current}\n"
                 "用法: msfilter <场名关键字> [关键字...]\n"
-                "按场名子串匹配，如: msfilter 金 玉 王座\n"
+                "按场名子串匹配，如: msfilter 金 玉 王座 天外有天\n"
                 "清空: msfilter all|不限"
             )
             return
@@ -2212,7 +2212,7 @@ class TenhouWatch(Star):
 
     @filter.command("msls")
     async def ms_live_list(self, event: AstrMessageEvent, arg: str = ""):
-        """列出可跟踪的雀魂对局：玉之间、王座之间、比赛场（含四位码）。
+        """列出可跟踪的雀魂对局：玉之间、王座之间、天外有天、比赛场（含四位码）。
 
         带比赛号（纯数字）时只列那场比赛的进行中对局与最新牌谱。
         """
@@ -2272,6 +2272,9 @@ class TenhouWatch(Star):
                                   key=newest), 6))
             groups.append(("王座之间",
                            sorted([g for g in ranked if in_room(g, "王座")],
+                                  key=newest), 4))
+            groups.append(("天外有天",
+                           sorted([g for g in ranked if in_room(g, "天外有天")],
                                   key=newest), 4))
             groups.append(("比赛场", sorted(contest, key=newest), 5))
 

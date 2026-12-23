@@ -79,6 +79,7 @@ def sapk_field_mode(field: str) -> int:
 
     场名由 _MS_MODE_LABEL 的"四東/四南/三東/三南"加段位场拼成。三麻以"三"开头，
     东风以"東/东"出现判定；比赛场名不带这两者，会落到 0（不显示牌谱屋场次）。
+    「天外有天」同样落到 0：牌谱屋尚未收录该模式，不能套王座场的安定/五率常量。
     """
     f = (field or "").strip()
     three = f.startswith("三")
@@ -184,6 +185,16 @@ def koromo_blocked_reason() -> str:
 # 其余 101/102 与 201-227 中的多数值当前恒为空。保留全量遍历以覆盖冷门场，
 # 但结果会按 filter_id 记录场信息，不再依赖 GameConfig.category。
 LIVE_MODE_IDS = [101, 102] + list(range(201, 229))
+# 新场探测区（2026-12-23「天外有天」启航季起）：不在旧 201~228 内的 filter_id。
+# 低频探测（每 10 分钟一轮），一旦某 fid 返回了对局就自动激活进常驻扫描，
+# 不盲目把每轮请求数翻倍，也不会漏掉官方新增的段位场。
+EXTRA_LIVE_MODE_IDS = list(range(229, 241))
+EXTRA_PROBE_INTERVAL = 600.0
+
+# 「天外有天」(魂天段位专属新场，MR 积分体系) 的精确锚定表。
+# 线上抓到样本后把真实 filter_id / mode_id 填进来即可从「兜底识别」升级为精确识别。
+TIANWAI_FIDS: frozenset[int] = frozenset()
+TIANWAI_MODE_IDS: frozenset[int] = frozenset()
 
 # filter_id → 段位场。live list 是按场请求的，请求参数就是场身份，比拿各家段位
 # 猜可靠（段位房允许相邻段位同桌：玉之间坐满四个雀豪，按段位推断会念成金之间，
@@ -392,10 +403,21 @@ def ms_field_by_tiers(tiers: list[int]) -> str:
 
 
 def ms_field_name(tiers: list[int], mode_id: int = 0, filter_id: int = 0) -> str:
-    """段位场场名：服务端给的场身份（请求参数 / mode_id）优先，段位推断兜底。"""
-    return (MS_LIVE_FID_FIELD.get(filter_id)
-            or _MS_MODE_ID_FIELD.get(mode_id)
-            or ms_field_by_tiers(tiers))
+    """段位场场名：服务端给的场身份（请求参数 / mode_id）优先，段位推断兜底。
+
+    天外有天是魂天专属的段位场（MR 积分），不沿用王座 PT 口径：
+      1. 锚定表命中的 filter_id / mode_id 直接认定；
+      2. 未锚定时，若 mode_id 不在已知金/玉/王座表内且全桌都是魂天（tier>=6），
+         也按天外有天识别——避免把新场误念成「王座」（ms_field_by_tiers 的兜底）。
+    """
+    if filter_id in TIANWAI_FIDS or mode_id in TIANWAI_MODE_IDS:
+        return "天外有天"
+    known = MS_LIVE_FID_FIELD.get(filter_id) or _MS_MODE_ID_FIELD.get(mode_id)
+    if known:
+        return known
+    if mode_id and tiers and all(t >= 6 for t in tiers):
+        return "天外有天"
+    return ms_field_by_tiers(tiers)
 
 
 def ms_room_name(game_config, tiers: list[int], filter_id: int = 0) -> str:
@@ -713,6 +735,9 @@ class MahjongSoulClient:
         self._contest_cache_at = 0.0
         # 已留过判场样本的 filter_id（见 _log_unanchored_mode）
         self._fid_logged: set = set()
+        # 新场探测区已激活的 filter_id 与上次探测时刻（见 _fetch_live_list）
+        self._extra_fids: set = set()
+        self._extra_probe_at = 0.0
 
     # ---- 连接层 ----
 
@@ -1315,11 +1340,19 @@ class MahjongSoulClient:
         # 遍历所有有效模式（LIVE_MODE_IDS）拉取，按 uuid 去重合并为全量可观战对局。
         # 单个模式请求失败（如 code 8 或网络抖动）不影响其他模式，仍返回已拉到的部分；
         # 调用方可在结果为空时再用 fetchAccountState 兜底检测 playing 状态。
+        # 新场探测区（含「天外有天」可能的新 filter_id）低频轮询，发现非空即激活常驻。
+        now = time.time()
+        probing = now - self._extra_probe_at >= EXTRA_PROBE_INTERVAL
+        if probing:
+            self._extra_probe_at = now
+        fids = list(LIVE_MODE_IDS) + sorted(self._extra_fids)
+        if probing:
+            fids += [f for f in EXTRA_LIVE_MODE_IDS if f not in self._extra_fids]
         seen = set()
         out = []
         # 分批并发（每批 6 个），避免一次性发起过多请求触发服务器限流。
-        for i in range(0, len(LIVE_MODE_IDS), 6):
-            chunk = LIVE_MODE_IDS[i:i + 6]
+        for i in range(0, len(fids), 6):
+            chunk = fids[i:i + 6]
             results = await asyncio.gather(
                 *(self._fetch_live_list_mode(fid) for fid in chunk),
                 return_exceptions=True)
@@ -1327,6 +1360,9 @@ class MahjongSoulClient:
                 if isinstance(r, Exception) or not r:
                     continue
                 for game in r:
+                    fid = int(game.get("filter_id") or 0)
+                    if fid in EXTRA_LIVE_MODE_IDS:
+                        self._extra_fids.add(fid)
                     if game["uuid"] in seen:
                         continue
                     seen.add(game["uuid"])
@@ -1358,8 +1394,10 @@ class MahjongSoulClient:
         self._fid_logged.add(filter_id)
         cfg = live_list[0].game_config
         tiers = [p.level.id // 100 % 100 for p in live_list[0].players]
+        field = ms_field_name(tiers, cfg.meta.mode_id, filter_id)
         logger.info(f"[ms] live fid={filter_id} 未锚定：mode_id={cfg.meta.mode_id} "
-                 f"mode={cfg.mode.mode} 行数={len(live_list)} 首家段位={tiers}")
+                    f"mode={cfg.mode.mode} 行数={len(live_list)} 首家段位={tiers} "
+                    f"判场={field}（确认后可把 fid/mode_id 加入锚定表）")
 
     @staticmethod
     def _live_row(lv, contest: str = "", filter_id: int = 0) -> dict:
