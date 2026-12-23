@@ -1,5 +1,15 @@
 # 更新日志
 
+## v3.17.4 (2026-12-23)
+
+天外有天场显示 MR 积分（雀魂客户端 4.0.52 协议新增字段）：
+
+- **协议补齐**：用 4.0.52 版 `liqi.proto` 重新生成 `ms/protocol_pb2.py`，补齐 `Account/PlayerGameView/PlayerBaseView/AccountCacheView` 的 `peak_mr_list`、`GameMetaData.peak_season_id/peak_category/peak_mr_list`、`GameEndResult.PlayerItem` 与 `RecordPlayerResult` 的 `origin_mr/final_mr`、`NotifyGameFinishRewardV2.MrChange` 等定义；原有消息与字段号不变，已去掉生成器自带的运行时版本校验，兼容旧版 protobuf。
+- **开局座位列**：天外有天场在段位后追加当前赛季 MR（`魂天2 8.8 MR 1512`）；优先取 `fetchAccountInfo.peak_mr_list`，缺失时退回 live 行 `PlayerGameView.peak_mr_list` 或 `GameMetaData.peak_mr_list`，并按该场 `peak_category/peak_season_id` 对齐那一条；普通场不变。牌谱屋数据源下该场 `field_mode=0`，不会覆盖这一列。
+- **终局括号列**：观战流终局帧（`NotifyGameEndResult`）、牌谱 head、牌谱回放三条路径统一优先显示 MR 收支（`45200(MR 1512 +12)`），普通场仍显示段位分变化；`rank_rows` 支持文本尾列，播报行解析与定制文案 `{pt}` 兼容该格式。
+- **查询指令**：`mspt` 在段位与 PT 之后追加当前赛季 MR。
+- README「天外有天」章节更新为已支持 MR 显示。
+
 ## v3.17.3 (2026-12-23)
 
 合规修复：`ms/base.py` 改用 `from astrbot.api import logger`，移除 Python 内置 `logging` 导入，符合 AstrBot 日志规范。
@@ -24,7 +34,7 @@
 - 实测 CN 服该场 `filter_id` 为 301–304、`mode_id` 为 501–504（302=四南 `mode_id=502`、304=三南 `mode_id=504`，均已抓到进行中对局；301/303 有效但当时无对局，按同组序列推断为四東/三東）。
 - `LIVE_MODE_IDS` 常规扫描直接纳入 301–304，`TIANWAI_FIDS` / `TIANWAI_MODE_IDS` 填入实测值，场名稳定识别为「四南天外有天」「三南天外有天」。
 - 已锚定的天外有天 filter 不再触发「未锚定」提示日志。
-- README 更新实测锚定信息，并注明当前协议不含 MR 字段、暂不显示 MR 分数。
+- README 更新实测锚定信息，并注明当时协议不含 MR 字段、暂不显示 MR 分数（v3.17.4 已补齐并支持显示）。
 
 ## v3.17.0 (2026-12-23)
 

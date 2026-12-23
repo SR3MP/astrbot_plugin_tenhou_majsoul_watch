@@ -227,18 +227,28 @@ def fmt_num(v) -> str:
 
 
 def rank_rows(items) -> list:
-    """[(名字, 终局绝对点数, 服务端点位)] → 【对局完成】那几行的 [(名字, 点数, 括号里那列)]。
+    """[(名字, 终局绝对点数, 服务端点位或已格式化文本)] → 【对局完成】那几行的 [(名字, 点数, 括号里那列)]。
 
-    点数只准用服务端给的绝对终局点数，不做任何加减；括号那列是 grading_score，
-    实测比赛场整场都是 0，那就整列省掉。
+    点数只准用服务端给的绝对终局点数，不做任何加减；括号那列通常是 grading_score
+    （实测比赛场整场都是 0，那就整列省掉），天外有天场传的是已格式化好的 MR 文本
+    （`ms_mr_text` 的 `MR 1512 +12`），字符串原样保留。
     """
-    rows = [(int(final), float(pt), nm) for nm, final, pt in (items or []) if nm]
+    rows = []
+    for nm, final, pt in (items or []):
+        if not nm:
+            continue
+        tail = pt if isinstance(pt, str) else float(pt or 0.0)
+        rows.append((int(final), tail, nm))
     if not rows:
         return []
     rows.sort(key=lambda r: -r[0])
-    has_pt = any(abs(p) > 1e-6 for _, p, _ in rows)
-    return [(nm, final, fmt_num(pt) if has_pt else None)
-            for final, pt, nm in rows]
+
+    def _has(v) -> bool:
+        return bool(v.strip()) if isinstance(v, str) else abs(v) > 1e-6
+
+    has_tail = any(_has(t) for _, t, _ in rows)
+    return [(nm, final, (t if isinstance(t, str) else fmt_num(t)) if has_tail else None)
+            for final, t, nm in rows]
 
 
 def finish_text(mid: str, rows, focus=(), notes=()) -> str:

@@ -28,7 +28,8 @@ from astrbot.api import logger
 from .broadcast import (event_head, finish_text, now_hm, rank_rows, score_rows,
                         start_text)
 from .majsoul_client import (MSRpcError, UA, decode_action_data,
-                             ms_field_label, ms_final_point, ms_short_id)
+                             ms_field_label, ms_final_point, ms_mr_text,
+                             ms_short_id)
 
 WIND_CN = {0: "东", 1: "南", 2: "西", 3: "北"}
 
@@ -353,11 +354,22 @@ def replay_text(mid: str, field: str, names: list[str], hands: list[dict],
 
 
 def final_rows(result, names: list[str]) -> list:
-    """牌谱 head.result（[(座位, 终局绝对点数, 点位)]）→ 【对局完成】那几行。"""
-    items = [(_seat_name(names, int(seat)), final, pt)
-             for seat, final, pt in (result or [])]
-    if items and not any(int(f) for _nm, f, _pt in items):
+    """牌谱 head.result → 【对局完成】那几行。
+
+    每项是 `(座位, 终局绝对点数, 段位分变化[, 开局MR, 终局MR])`；天外有天场服务端
+    会填 MR，这时括号列优先报 MR 收支（`MR 1512 +12`），普通场仍报段位分变化。
+    """
+    parsed = []
+    for row in (result or []):
+        seat, final, pt = int(row[0]), row[1], row[2]
+        origin_mr = int(row[3] or 0) if len(row) > 3 else 0
+        final_mr = int(row[4] or 0) if len(row) > 4 else 0
+        parsed.append((_seat_name(names, seat), final, pt, origin_mr, final_mr))
+    if not parsed or not any(int(f) for _nm, f, _pt, _om, _fm in parsed):
         return []          # 服务端这几个字段整场没填：没有点数可讲
+    has_mr = any(fm > 0 for _nm, _f, _pt, _om, fm in parsed)
+    items = [(_nm, f, ms_mr_text(fm, om) if has_mr else _pt)
+             for _nm, f, _pt, om, fm in parsed]
     return rank_rows(items)
 
 
@@ -726,15 +738,15 @@ class MsGameSession:
         if self.finished:
             return True
         # NotifyGameEndResult 的 PlayerItem：绝对终局点数在 part_point_1/2，
-        # total_point 还叠了顺位奖励不能直接用；grading_score 是段位分变化。
-        items = [(_seat_name(self.names, int(p.seat)),
-                   ms_final_point(p), float(p.grading_score))
+        # total_point 还叠了顺位奖励不能直接用；grading_score 是段位分变化；
+        # origin_mr/final_mr 只有天外有天场才填（终局优先报 MR 收支）。
+        items = [(int(p.seat), ms_final_point(p), float(p.grading_score),
+                  int(getattr(p, "origin_mr", 0) or 0),
+                  int(getattr(p, "final_mr", 0) or 0))
                  for p in (result or [])]
-        if not items or not any(int(f) for _nm, f, _pt in items):
-            return False     # 服务端这几个字段整场没填：没有点数可讲
-        rows = rank_rows(items)
+        rows = final_rows(items, self.names)
         if not rows:
-            return False
+            return False     # 服务端这几个字段整场没填：没有点数可讲
         self.finished = True
         await self._emit(finish_text(self.mid, rows, self.watchers,
                                      [f"注: {self.note}"] if self.note else []))

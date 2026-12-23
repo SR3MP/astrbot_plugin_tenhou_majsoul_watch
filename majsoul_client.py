@@ -651,6 +651,64 @@ def ms_pt_text(rank: str, pt) -> str:
     return str(pt)
 
 
+def ms_peak_mr_entries(items) -> list:
+    """PeakMrItem / Account.PeakMrEntry 列表 → [{category, season_id, mr, rank, game_count}]。
+
+    天外有天（魂天专属段位场，MR 积分体系）每个赛季/模式各记一项 MR。客户端
+    4.0.52 协议起，Account.peak_mr_list、PlayerGameView.peak_mr_list、
+    GameMetaData.peak_mr_list（后者带 account_id）都带这份数据；mr 为 0 的条目
+    保留原样，由 ms_pick_mr 挑当前赛季那条时跳过。
+    """
+    out = []
+    for it in items or []:
+        try:
+            out.append({
+                "category": int(getattr(it, "category", 0) or 0),
+                "season_id": int(getattr(it, "season_id", 0) or 0),
+                "mr": int(getattr(it, "mr", 0) or 0),
+                "rank": int(getattr(it, "rank", 0) or 0),
+                "game_count": int(getattr(it, "game_count", 0) or 0),
+            })
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return out
+
+
+def ms_pick_mr(entries, category=None, season_id=None):
+    """从 MR 列表挑当前天外有天赛季那一条（category/season 对齐；缺省取最新赛季）。"""
+    cand = [e for e in (entries or []) if e.get("mr")]
+    if not cand:
+        return None
+    if category:
+        hit = [e for e in cand if e.get("category") == category]
+        if hit:
+            cand = hit
+    if season_id:
+        hit = [e for e in cand if e.get("season_id") == season_id]
+        if hit:
+            cand = hit
+    return max(cand, key=lambda e: (e.get("season_id") or 0, e.get("mr") or 0))
+
+
+def ms_mr_text(final_mr, origin_mr) -> str:
+    """终局括号里的 MR：`MR 1512 +12`；服务端没给 MR（非天外有天场）返回空串。
+
+    不写成 `MR 1512(+12)`：终局那行本来就有外层括号（`名字 45200(MR 1512 +12)`），
+    内外两层括号会让播报解析（_SCORE_LINE_RE / 定制模板的行解析）对不上括号。
+    """
+    try:
+        fm = int(final_mr or 0)
+        om = int(origin_mr or 0)
+    except (TypeError, ValueError):
+        return ""
+    if fm <= 0:
+        return ""
+    if om <= 0 or om == fm:
+        return f"MR {fm}"
+    d = fm - om
+    return f"MR {fm} {'+' if d > 0 else ''}{d}"
+
+
 def ms_level_text(rank: str, pt, max_pt) -> str:
     """雀魂座位那一列：`雀杰一 603/1200`。
 
@@ -740,6 +798,11 @@ def ms_format_pt(stats: dict) -> str:
         text += f"\n{rank3} {ms_pt_text(rank3, pt3)}"
         if max_pt3 != 0:
             text += f"/{max_pt3}"
+
+    # 天外有天 MR（魂天专属段位场，协议 peak_mr_list）
+    mr_hit = ms_pick_mr(stats.get("peak_mr"))
+    if mr_hit and mr_hit.get("mr"):
+        text += f"\nMR {mr_hit['mr']}"
 
     return f"{nick}\n{text}"
 
@@ -1029,27 +1092,43 @@ class MahjongSoulClient:
                     return koromo
             return {}
 
-    def seat_bits(self, players, three: bool) -> list:
-        """各家 `段位 pt/上限`，与 players 下标对位；查不到的座位给空串。
+    def seat_bits(self, players, three: bool, field: str = "",
+                  peak_season_id: int = 0, peak_category: int = 0) -> list:
+        """各家 `段位 pt/上限`（天外有天场再加 `MR 数值`），与 players 下标对位；
+        查不到的座位给空串。
 
         live list 里不带 PT，只能 fetchAccountInfo 一家问一次，所以按账号缓存
         20 分钟——同一个人连着开几场不必反复问。三麻场问的是 level3。
+        天外有天是魂天专属的 MR 积分场：`fetchAccountInfo.peak_mr_list` 里取当前
+        赛季/类别那条 MR 接在段位后面（`魂天2 8.8 MR 1512`）；账号资料没给就退回
+        live 行 `PlayerGameView.peak_mr_list` 自带的那份。
         """
+        tianwai = "天外有天" in str(field or "")
         out = []
         for p in players or []:
             aid = p.get("account_id") if isinstance(p, dict) else None
             info = self._rank_of(aid) if aid else {}
             if three:
                 # 三麻只认 level3；列表行不带 PT，查不到就留空，不用四麻数据顶替
-                out.append(ms_level_text(info.get("rank3") or "",
-                                         info.get("pt3"), info.get("max_pt3")))
+                bit = ms_level_text(info.get("rank3") or "",
+                                    info.get("pt3"), info.get("max_pt3"))
             else:
                 bit = ms_level_text(info.get("rank") or "",
                                     info.get("pt"), info.get("max_pt"))
                 if not bit:
                     # 查不到人：列表行自带的段位还能报，只是没有分数
                     bit = ms_level_text(p.get("rank") or "", None, None)
-                out.append(bit)
+            if tianwai:
+                mr_hit = ms_pick_mr(info.get("peak_mr"),
+                                    category=peak_category or None,
+                                    season_id=peak_season_id or None)
+                if not mr_hit and isinstance(p, dict):
+                    mr_hit = ms_pick_mr(p.get("peak_mr"),
+                                        category=peak_category or None,
+                                        season_id=peak_season_id or None)
+                if mr_hit and mr_hit.get("mr"):
+                    bit = f"{bit} MR {mr_hit['mr']}".strip()
+            out.append(bit)
         return out
 
     def _rank_of(self, account_id: int) -> dict:
@@ -1421,6 +1500,8 @@ class MahjongSoulClient:
             "max_pt": ms_level_up(lvl.id),
             "level": lvl.id,
             "level3": lvl3.id if lvl3 else 0,
+            # 天外有天 MR（魂天专属段位场）：每个赛季/模式各一条，非魂天为空
+            "peak_mr": ms_peak_mr_entries(acc.peak_mr_list),
         }
         if lvl3 is not None and lvl3.id:
             d["rank3"] = ms_rank_name(lvl3.id)
@@ -1533,6 +1614,20 @@ class MahjongSoulClient:
         cfg = lv.game_config
         mode = cfg.mode.mode if cfg.HasField("mode") else 0
         three = ms_game_is_three(mode, len(lv.players))
+        meta = cfg.meta
+        # GameMetaData.peak_mr_list（PeakMrItem）是这一场开局时同桌各家的 MR，
+        # 按 account_id 建索引，给 PlayerGameView 没填 peak_mr_list 时兜底。
+        mr_by_aid = {}
+        try:
+            for m in meta.peak_mr_list:
+                try:
+                    aid_m, mr_v = int(m.account_id or 0), int(m.mr or 0)
+                except (TypeError, ValueError):
+                    continue
+                if aid_m and mr_v:
+                    mr_by_aid[aid_m] = mr_v
+        except AttributeError:
+            pass
         players = []
         tiers = []
         for idx, p in enumerate(lv.players):
@@ -1540,12 +1635,19 @@ class MahjongSoulClient:
             if not lvl_id:
                 lvl_id = p.level.id if p.HasField("level") else 0
             tiers.append(lvl_id // 100 % 100)
+            aid = int(p.account_id or 0)
+            peak_mr = ms_peak_mr_entries(p.peak_mr_list)
+            if not peak_mr and aid in mr_by_aid:
+                peak_mr = [{"category": int(meta.peak_category or 0),
+                            "season_id": int(meta.peak_season_id or 0),
+                            "mr": mr_by_aid[aid], "rank": 0, "game_count": 0}]
             players.append({
                 "seat": idx,
-                "account_id": p.account_id or 0,
+                "account_id": aid,
                 "nickname": p.nickname or "",
                 "level": lvl_id,
                 "rank": ms_rank_name(lvl_id),
+                "peak_mr": peak_mr,
             })
         row = {
             "uuid": lv.uuid,
@@ -1555,8 +1657,11 @@ class MahjongSoulClient:
             # GameConfig.mode.mode：1/2/11/12，和 fetchAccountStatisticInfo 里
             # AccountStatisticByGameMode.mode 同一套编号，五个率按它取对应那一档
             "mode": mode,
-            "mode_id": cfg.meta.mode_id,
+            "mode_id": meta.mode_id,
             "filter_id": filter_id,
+            # 天外有天场：当前 MR 赛季与类别（0 = 非 MR 场）
+            "peak_season_id": int(meta.peak_season_id or 0),
+            "peak_category": int(meta.peak_category or 0),
             "field": contest or ms_room_name(cfg, tiers, filter_id),
             "players": players,
             "live": True,
@@ -1691,10 +1796,14 @@ class MahjongSoulClient:
                 acc_by_seat[a.seat] = a
             point_by_seat = {}
             pt_by_seat = {}
+            mr_by_seat = {}
             if h.HasField("result"):
                 for p in h.result.players:
                     point_by_seat[p.seat] = ms_final_point(p)
                     pt_by_seat[p.seat] = float(p.grading_score)
+                    # 天外有天场才有值（origin_mr/final_mr 是开局与终局的 MR 积分）
+                    mr_by_seat[p.seat] = (int(getattr(p, "origin_mr", 0) or 0),
+                                          int(getattr(p, "final_mr", 0) or 0))
             players = []
             tiers = []
             for seat in range(4):
@@ -1702,6 +1811,7 @@ class MahjongSoulClient:
                 if a is None:
                     continue
                 tiers.append(a.level.id // 100 % 100)
+                om, fm = mr_by_seat.get(seat, (0, 0))
                 players.append({
                     "seat": seat,
                     "account_id": a.account_id or 0,
@@ -1711,12 +1821,16 @@ class MahjongSoulClient:
                     # 服务端给的终局绝对点数（不是相对原点的净胜点）
                     "final_point": point_by_seat.get(seat, 0),
                     "grading_score": pt_by_seat.get(seat, 0.0),
+                    "origin_mr": om,
+                    "final_mr": fm,
                 })
             head_info = {
                 "uuid": h.uuid,
                 "start_time": h.start_time,
                 "end_time": h.end_time,
                 "category": h.config.category,
+                "peak_season_id": int(h.config.meta.peak_season_id or 0),
+                "peak_category": int(h.config.meta.peak_category or 0),
                 "field": ms_room_name(h.config, tiers),
                 "players": players,
             }
@@ -1753,11 +1867,16 @@ class MahjongSoulClient:
             out["names"] = [acc[s].nickname if s in acc else "" for s in range(4)]
             out["field"] = ms_room_name(h.config, tiers)
             if h.HasField("result"):
-                # [(座位, 终局绝对点数, 段位分变化)]
-                # grading_score 是段位分变化——比赛场那几场服务端填的是 0。
+                # [(座位, 终局绝对点数, 段位分变化, 开局MR, 终局MR)]
+                # grading_score 是段位分变化——比赛场那几场服务端填的是 0；
+                # origin_mr/final_mr 只有天外有天场才填，其余场是 0。
                 out["result"] = [(int(p.seat), ms_final_point(p),
-                                  float(p.grading_score))
+                                  float(p.grading_score),
+                                  int(getattr(p, "origin_mr", 0) or 0),
+                                  int(getattr(p, "final_mr", 0) or 0))
                                  for p in h.result.players]
+            out["peak_season_id"] = int(h.config.meta.peak_season_id or 0)
+            out["peak_category"] = int(h.config.meta.peak_category or 0)
             out["start_time"] = h.start_time
             out["end_time"] = h.end_time
         tn, det = decode_action_data(res.data)
@@ -2058,6 +2177,9 @@ class MahjongSoulWatcher:
             "uuid": uuid_str,
             "field": field,
             "mode": (lg or {}).get("mode") or 0,
+            # 天外有天场：当前 MR 赛季/类别，座位列取 MR 时用来对齐那一条
+            "peak_season_id": (lg or {}).get("peak_season_id") or 0,
+            "peak_category": (lg or {}).get("peak_category") or 0,
             "players": players,
             "three": three,
             "accounts": set(members),
@@ -2099,7 +2221,10 @@ class MahjongSoulWatcher:
                 three = len(players) == 3
             # 每家一次 fetchAccountInfo + 一次 fetchAccountStatisticInfo：
             # 这线程本来就是轮询线程，慢一点不影响别处
-            bits = self.client.seat_bits(players, bool(three))
+            bits = self.client.seat_bits(
+                players, bool(three), game.get("field") or "",
+                int(game.get("peak_season_id") or 0),
+                int(game.get("peak_category") or 0))
             rates = self.client.seat_rates(players, game.get("mode"))
             if _RATE_SOURCE == "sapk":
                 field = str(game.get("field") or "")
@@ -2175,14 +2300,19 @@ class MahjongSoulWatcher:
             # 还会占掉去重坑，和随后观战流/牌谱补上的完整版撞成两条。
             logger.info(f"[ms] 对局 {mid} 终局牌谱暂不可读，跳过播报，等后续补完整版")
             return
+        players = head["players"]
+        # 天外有天场：终局括号列报 MR 收支（`MR 1512 +12`）；普通场仍报段位分变化
+        has_mr = any(int(p.get("final_mr") or 0) > 0 for p in players)
         has_pt = any(abs(float(p.get("grading_score") or 0.0)) > 1e-6
-                     for p in head["players"])
+                     for p in players)
         rows = rank_rows([(p.get("nickname") or "?",
                             int(p.get("final_point") or 0),
-                            float(p.get("grading_score") or 0.0))
-                          for p in head["players"]])
+                            ms_mr_text(p.get("final_mr"), p.get("origin_mr"))
+                            if has_mr
+                            else float(p.get("grading_score") or 0.0))
+                          for p in players])
         notes = [f"注: 用时{minutes}分，名次和点数取自终局牌谱"
-                 + ("" if has_pt else "，段位分未提供")]
+                 + ("" if (has_pt or has_mr) else "，段位分未提供")]
         self._notifier(finish_text(mid, rows, focus, notes),
                        set(game["accounts"]), game["field"], mid)
 
