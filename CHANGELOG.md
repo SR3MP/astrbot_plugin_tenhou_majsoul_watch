@@ -1,5 +1,12 @@
 # 更新日志
 
+## v3.17.6 (2026-12-23)
+
+修复 `ms/protocol_pb2.py` 与其他雀魂插件在 protobuf 默认描述符池里撞名导致插件加载失败：
+
+- **现象**：`ms/base.py` 导入 `protocol_pb2` 抛 `Couldn't build proto file into descriptor pool: duplicate file name protocol.proto`，插件整体不加载；同进程只要有别的插件（如已停用的旧版 `astrbot_plugin_tenhou_watch`）先注册过 `protocol.proto`（`package lq`）就会触发，加载顺序决定成败。
+- **修复**：重新生成 pb2 时把 proto 文件名改为 `tenhou_majsoul_watch_liqi.proto`、包名改为专属的 `lq_tw`（全文件 1562 处 `.lq.` 引用同步替换），不再与任意插件的 `protocol.proto` / `lq.*` 符号冲突；字段号、消息结构与 1215 个导出符号保持不变。已验证在 protobuf 4.25.3 与 7.36.2 下、先加载对方 pb2 再加载本插件均可正常导入。
+
 ## v3.17.5 (2026-12-23)
 
 修复重启后雀魂对局"能跟踪、能进自动观战流，但群里一条播报都不发"：
